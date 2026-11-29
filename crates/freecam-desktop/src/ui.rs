@@ -225,7 +225,7 @@ impl FreeCamDesktopApp {
             pc_codecs: scan_pc_decoder_codecs(),
             show_preview: true,
             was_minimized: false,
-            tray: crate::tray::SystemTray::new(),
+            tray: crate::tray::SystemTray::new(Some(cc.egui_ctx.clone())),
             main_hwnd: None,
             hidden_to_tray: false,
             close_to_tray: true,
@@ -612,15 +612,10 @@ impl eframe::App for FreeCamDesktopApp {
             ConnectionStatus::Connected { .. } | ConnectionStatus::Connecting(_)
         );
 
-        let tray_action = self
-            .tray
-            .as_ref()
-            .and_then(|t| t.poll(self.hidden_to_tray, is_busy));
+        let tray_action = self.tray.as_ref().and_then(|t| t.poll());
         if let Some(action) = tray_action {
             match action {
                 crate::tray::TrayAction::ShowWindow => self.set_hidden_to_tray(false, ctx),
-                crate::tray::TrayAction::HideWindow => self.set_hidden_to_tray(true, ctx),
-                crate::tray::TrayAction::StopStream => self.ctrl.stop_session(),
                 crate::tray::TrayAction::QuitApp => {
                     self.quitting = true;
                     self.ctrl.disconnect();
