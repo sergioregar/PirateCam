@@ -16,6 +16,8 @@ version = "1.0.0"
 edition = "2024"
 authors = ["PirateCam Contributors"]
 license = "MIT"
+homepage = "https://piratecam.web.id"
+repository = "https://github.com/sergioregar/PirateCam"
 
 [workspace.dependencies]
 freecam-protocol = { path = "crates/freecam-protocol" }

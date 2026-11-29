@@ -10,9 +10,14 @@
 </p>
 
 <p align="center">
+  <a href="https://piratecam.web.id"><img src="https://img.shields.io/badge/website-piratecam.web.id-D92323.svg" alt="Official Website" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-crimson.svg" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Android-202026" alt="Platform" />
   <img src="https://img.shields.io/badge/language-Rust%20%7C%20Kotlin-orange" alt="Language" />
+</p>
+
+<p align="center">
+  <strong>Official Website &amp; Downloads:</strong> <a href="https://piratecam.web.id">https://piratecam.web.id</a>
 </p>
 
 ---
