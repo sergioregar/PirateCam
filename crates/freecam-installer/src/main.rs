@@ -171,7 +171,7 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         BS_OWNERDRAW, CS_DROPSHADOW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
-        DestroyWindow, DispatchMessageW, DrawIconEx, ES_AUTOHSCROLL, ES_READONLY, GWLP_USERDATA,
+        DestroyWindow, DispatchMessageW, DrawIconEx, ES_AUTOHSCROLL, GWLP_USERDATA,
         GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
         GetWindowTextW, HICON, HMENU, HTCAPTION, HTCLIENT, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE,
         LR_SHARED, LoadCursorW, LoadImageW, MB_ICONERROR, MB_OK, MSG, PostMessageW,
@@ -195,7 +195,6 @@ mod win_impl {
     const ID_STATUS: usize = 107;
     const ID_BTN_INSTALL: usize = 108;
     const ID_BTN_CANCEL: usize = 109;
-    const ID_LBL_SUBHINT: usize = 110;
 
     const WM_APP_PROGRESS: u32 = WM_APP + 1;
     const WM_APP_DONE: u32 = WM_APP + 2;
@@ -759,7 +758,6 @@ mod win_impl {
         hwnd_startmenu: HWND,
         hwnd_launch: HWND,
         hwnd_remove_vcam: HWND,
-        hwnd_subhint: HWND,
         hwnd_status: HWND,
         hwnd_btn_install: HWND,
         hwnd_btn_cancel: HWND,
@@ -1125,7 +1123,6 @@ mod win_impl {
                     hwnd_startmenu: HWND::default(),
                     hwnd_launch: HWND::default(),
                     hwnd_remove_vcam: HWND::default(),
-                    hwnd_subhint: HWND::default(),
                     hwnd_status: HWND::default(),
                     hwnd_btn_install: HWND::default(),
                     hwnd_btn_cancel: HWND::default(),
@@ -1155,6 +1152,7 @@ mod win_impl {
                 let w_button = to_wide("BUTTON");
 
                 // Custom owner-drawn dark-theme checkboxes (crisp white text on dark background)
+                let chk_w = if mode == AppMode::Uninstall { 404 } else { 464 };
                 let make_chk = |id: usize, y: i32, text: &str| -> HWND {
                     let wt = to_wide(text);
                     let h = unsafe {
@@ -1165,7 +1163,7 @@ mod win_impl {
                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
                             s(28),
                             s(y),
-                            s(464),
+                            s(chk_w),
                             s(26),
                             hwnd,
                             HMENU(id as *mut _),
@@ -1248,121 +1246,41 @@ mod win_impl {
                         make_chk(ID_CHK_STARTMENU, 190, "Create Start Menu shortcuts");
                     state.hwnd_launch =
                         make_chk(ID_CHK_LAUNCH, 220, "Launch PirateCam after setup completes");
-                } else {
-                    // Uninstall Location label + read-only Edit box (full width)
-                    let w_lbl_dir = to_wide("Installed Location:");
-                    let lbl_dir = unsafe {
+
+                    // Status label below custom progress bar (Install mode only)
+                    let w_ready = to_wide(init_status);
+                    state.hwnd_status = unsafe {
                         CreateWindowExW(
                             WINDOW_EX_STYLE(0),
                             PCWSTR(w_static.as_ptr()),
-                            PCWSTR(w_lbl_dir.as_ptr()),
+                            PCWSTR(w_ready.as_ptr()),
                             WS_CHILD | WS_VISIBLE,
                             s(28),
-                            s(88),
-                            s(464),
-                            s(18),
-                            hwnd,
-                            HMENU::default(),
-                            HINSTANCE(hinst.0),
-                            None,
-                        )
-                        .unwrap_or_default()
-                    };
-                    set_font(lbl_dir, state.h_sub_font);
-
-                    let w_inst_dir = to_wide(&uninstall_dir.to_string_lossy());
-                    state.hwnd_dir = unsafe {
-                        CreateWindowExW(
-                            WINDOW_EX_STYLE(0),
-                            PCWSTR(w_edit.as_ptr()),
-                            PCWSTR(w_inst_dir.as_ptr()),
-                            WS_CHILD
-                                | WS_VISIBLE
-                                | WINDOW_STYLE((ES_AUTOHSCROLL | ES_READONLY) as u32),
-                            s(38),
-                            s(118),
-                            s(444),
-                            s(18),
-                            hwnd,
-                            HMENU(ID_EDIT_DIR as *mut _),
-                            HINSTANCE(hinst.0),
-                            None,
-                        )
-                        .unwrap_or_default()
-                    };
-                    set_font(state.hwnd_dir, state.h_body_font);
-
-                    let w_desc = to_wide("PirateCam Desktop, shortcuts, and app registration will be removed.");
-                    let lbl_desc = unsafe {
-                        CreateWindowExW(
-                            WINDOW_EX_STYLE(0),
-                            PCWSTR(w_static.as_ptr()),
-                            PCWSTR(w_desc.as_ptr()),
-                            WS_CHILD | WS_VISIBLE,
-                            s(28),
-                            s(158),
+                            s(280),
                             s(464),
                             s(20),
                             hwnd,
-                            HMENU::default(),
+                            HMENU(ID_STATUS as *mut _),
                             HINSTANCE(hinst.0),
                             None,
                         )
                         .unwrap_or_default()
                     };
-                    set_font(lbl_desc, state.h_sub_font);
-
+                    set_font(state.hwnd_status, state.h_sub_font);
+                } else {
                     state.hwnd_remove_vcam = make_chk(
                         ID_CHK_REMOVE_VCAM,
-                        188,
-                        "Also remove PirateCam Virtual Camera",
+                        92,
+                        "Uninstall PirateCam Virtual Camera",
                     );
-
-                    let w_hint = to_wide(
-                        "Uncheck to keep the PirateCam Virtual Camera available in OBS, Discord, or Zoom.",
-                    );
-                    state.hwnd_subhint = unsafe {
-                        CreateWindowExW(
-                            WINDOW_EX_STYLE(0),
-                            PCWSTR(w_static.as_ptr()),
-                            PCWSTR(w_hint.as_ptr()),
-                            WS_CHILD | WS_VISIBLE,
-                            s(56),
-                            s(218),
-                            s(436),
-                            s(32),
-                            hwnd,
-                            HMENU(ID_LBL_SUBHINT as *mut _),
-                            HINSTANCE(hinst.0),
-                            None,
-                        )
-                        .unwrap_or_default()
-                    };
-                    set_font(state.hwnd_subhint, state.h_sub_font);
                 }
 
-                // Status label below custom progress bar
-                let w_ready = to_wide(init_status);
-                state.hwnd_status = unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE(0),
-                        PCWSTR(w_static.as_ptr()),
-                        PCWSTR(w_ready.as_ptr()),
-                        WS_CHILD | WS_VISIBLE,
-                        s(28),
-                        s(280),
-                        s(464),
-                        s(20),
-                        hwnd,
-                        HMENU(ID_STATUS as *mut _),
-                        HINSTANCE(hinst.0),
-                        None,
-                    )
-                    .unwrap_or_default()
-                };
-                set_font(state.hwnd_status, state.h_sub_font);
-
                 // Footer buttons (owner-drawn)
+                let (cancel_x, primary_x, btn_y) = if mode == AppMode::Uninstall {
+                    (216, 328, 158)
+                } else {
+                    (276, 388, 322)
+                };
                 let w_cancel = to_wide("Cancel");
                 state.hwnd_btn_cancel = unsafe {
                     CreateWindowExW(
@@ -1370,8 +1288,8 @@ mod win_impl {
                         PCWSTR(w_button.as_ptr()),
                         PCWSTR(w_cancel.as_ptr()),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                        s(276),
-                        s(322),
+                        s(cancel_x),
+                        s(btn_y),
                         s(102),
                         s(36),
                         hwnd,
@@ -1394,8 +1312,8 @@ mod win_impl {
                         PCWSTR(w_button.as_ptr()),
                         PCWSTR(w_primary.as_ptr()),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                        s(388),
-                        s(322),
+                        s(primary_x),
+                        s(btn_y),
                         s(104),
                         s(36),
                         hwnd,
@@ -1603,7 +1521,7 @@ mod win_impl {
                     let mut r_title = RECT {
                         left: s(84),
                         top: s(22),
-                        right: s(420),
+                        right: client.right - s(100),
                         bottom: s(66),
                     };
                     let mut w_title = to_wide_chars(if state.mode == AppMode::Uninstall {
@@ -1613,89 +1531,92 @@ mod win_impl {
                     });
                     DrawTextW(hdc, &mut w_title, &mut r_title, DT_SINGLELINE | DT_VCENTER);
 
-                    // Rounded dark container around the Location edit box
-                    let loc_box = RECT {
-                        left: s(28),
-                        top: s(110),
-                        right: if state.mode == AppMode::Uninstall {
-                            s(492)
-                        } else {
-                            s(392)
-                        },
-                        bottom: s(144),
-                    };
-                    let loc_brush = CreateSolidBrush(COLORREF(COL_SURFACE));
-                    let loc_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_BORDER));
-                    let olb = SelectObject(hdc, loc_brush);
-                    let olp = SelectObject(hdc, loc_pen);
-                    let _ = RoundRect(
-                        hdc,
-                        loc_box.left,
-                        loc_box.top,
-                        loc_box.right,
-                        loc_box.bottom,
-                        s(6),
-                        s(6),
-                    );
-                    SelectObject(hdc, olb);
-                    SelectObject(hdc, olp);
-                    let _ = DeleteObject(loc_brush);
-                    let _ = DeleteObject(loc_pen);
+                    if state.mode == AppMode::Install {
+                        // Rounded dark container around the Location edit box
+                        let loc_box = RECT {
+                            left: s(28),
+                            top: s(110),
+                            right: s(392),
+                            bottom: s(144),
+                        };
+                        let loc_brush = CreateSolidBrush(COLORREF(COL_SURFACE));
+                        let loc_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_BORDER));
+                        let olb = SelectObject(hdc, loc_brush);
+                        let olp = SelectObject(hdc, loc_pen);
+                        let _ = RoundRect(
+                            hdc,
+                            loc_box.left,
+                            loc_box.top,
+                            loc_box.right,
+                            loc_box.bottom,
+                            s(6),
+                            s(6),
+                        );
+                        SelectObject(hdc, olb);
+                        SelectObject(hdc, olp);
+                        let _ = DeleteObject(loc_brush);
+                        let _ = DeleteObject(loc_pen);
 
-                    // Custom dark progress bar (y = 262..272)
-                    let pct = state.progress_pct.load(Ordering::SeqCst).min(100) as i32;
-                    let track_rc = RECT {
-                        left: s(28),
-                        top: s(262),
-                        right: s(492),
-                        bottom: s(272),
-                    };
-                    let track_brush = CreateSolidBrush(COLORREF(COL_TRACK));
-                    let track_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_BORDER));
-                    let ob = SelectObject(hdc, track_brush);
-                    let op = SelectObject(hdc, track_pen);
-                    let _ = RoundRect(
-                        hdc,
-                        track_rc.left,
-                        track_rc.top,
-                        track_rc.right,
-                        track_rc.bottom,
-                        s(5),
-                        s(5),
-                    );
-                    SelectObject(hdc, ob);
-                    SelectObject(hdc, op);
-                    let _ = DeleteObject(track_brush);
-                    let _ = DeleteObject(track_pen);
-
-                    if pct > 0 {
-                        let fill_w = ((track_rc.right - track_rc.left) * pct) / 100;
-                        let fill_col = if pct >= 100 { COL_GREEN } else { COL_ACCENT };
-                        let fill_brush = CreateSolidBrush(COLORREF(fill_col));
-                        let fill_pen = CreatePen(PS_SOLID, 1, COLORREF(fill_col));
-                        let ob2 = SelectObject(hdc, fill_brush);
-                        let op2 = SelectObject(hdc, fill_pen);
+                        // Custom dark progress bar (y = 262..272)
+                        let pct = state.progress_pct.load(Ordering::SeqCst).min(100) as i32;
+                        let track_rc = RECT {
+                            left: s(28),
+                            top: s(262),
+                            right: s(492),
+                            bottom: s(272),
+                        };
+                        let track_brush = CreateSolidBrush(COLORREF(COL_TRACK));
+                        let track_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_BORDER));
+                        let ob = SelectObject(hdc, track_brush);
+                        let op = SelectObject(hdc, track_pen);
                         let _ = RoundRect(
                             hdc,
                             track_rc.left,
                             track_rc.top,
-                            track_rc.left + fill_w.max(s(8)),
+                            track_rc.right,
                             track_rc.bottom,
                             s(5),
                             s(5),
                         );
-                        SelectObject(hdc, ob2);
-                        SelectObject(hdc, op2);
-                        let _ = DeleteObject(fill_brush);
-                        let _ = DeleteObject(fill_pen);
+                        SelectObject(hdc, ob);
+                        SelectObject(hdc, op);
+                        let _ = DeleteObject(track_brush);
+                        let _ = DeleteObject(track_pen);
+
+                        if pct > 0 {
+                            let fill_w = ((track_rc.right - track_rc.left) * pct) / 100;
+                            let fill_col = if pct >= 100 { COL_GREEN } else { COL_ACCENT };
+                            let fill_brush = CreateSolidBrush(COLORREF(fill_col));
+                            let fill_pen = CreatePen(PS_SOLID, 1, COLORREF(fill_col));
+                            let ob2 = SelectObject(hdc, fill_brush);
+                            let op2 = SelectObject(hdc, fill_pen);
+                            let _ = RoundRect(
+                                hdc,
+                                track_rc.left,
+                                track_rc.top,
+                                track_rc.left + fill_w.max(s(8)),
+                                track_rc.bottom,
+                                s(5),
+                                s(5),
+                            );
+                            SelectObject(hdc, ob2);
+                            SelectObject(hdc, op2);
+                            let _ = DeleteObject(fill_brush);
+                            let _ = DeleteObject(fill_pen);
+                        }
                     }
 
                     // Divider line above footer buttons
+                    let div_y = if state.mode == AppMode::Uninstall {
+                        s(144)
+                    } else {
+                        s(308)
+                    };
                     let div_rect = RECT {
                         left: s(28),
-                        top: s(308),
-                        right: s(492),
-                        bottom: s(309),
+                        top: div_y,
+                        right: client.right - s(28),
+                        bottom: div_y + 1,
                     };
                     let div_brush = CreateSolidBrush(COLORREF(COL_BORDER));
                     FillRect(hdc, &div_rect, div_brush);
@@ -1712,17 +1633,9 @@ mod win_impl {
                     let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
                     let ctrl = HWND(lparam.0 as *mut _);
                     unsafe {
-                        // Read-only EDIT controls send WM_CTLCOLORSTATIC in Win32!
-                        if ctrl == state.hwnd_dir {
-                            SetBkColor(hdc, COLORREF(COL_SURFACE));
-                            SetTextColor(hdc, COLORREF(COL_SUBTEXT));
-                            return LRESULT(state.h_surface_brush.0 as isize);
-                        }
                         SetBkColor(hdc, COLORREF(COL_BG));
                         if ctrl == state.hwnd_status && state.finished.load(Ordering::SeqCst) {
                             SetTextColor(hdc, COLORREF(COL_GREEN));
-                        } else if ctrl == state.hwnd_subhint {
-                            SetTextColor(hdc, COLORREF(COL_MUTED));
                         } else if ctrl == state.hwnd_status {
                             SetTextColor(hdc, COLORREF(COL_SUBTEXT));
                         } else {
@@ -1931,18 +1844,20 @@ mod win_impl {
                 if !ptr.is_null() {
                     let state = unsafe { &*ptr };
                     state.progress_pct.store(wparam.0 as u32, Ordering::SeqCst);
-                    let text = state.status_text.lock().unwrap().clone();
-                    let wt = to_wide(&text);
-                    let bar_rc = RECT {
-                        left: state.s(26),
-                        top: state.s(260),
-                        right: state.s(496),
-                        bottom: state.s(276),
-                    };
-                    unsafe {
-                        let _ = SetWindowTextW(state.hwnd_status, PCWSTR(wt.as_ptr()));
-                        let _ = InvalidateRect(state.hwnd_status, None, true);
-                        let _ = InvalidateRect(hwnd, Some(&bar_rc), false);
+                    if state.mode == AppMode::Install {
+                        let text = state.status_text.lock().unwrap().clone();
+                        let wt = to_wide(&text);
+                        let bar_rc = RECT {
+                            left: state.s(26),
+                            top: state.s(260),
+                            right: state.s(496),
+                            bottom: state.s(276),
+                        };
+                        unsafe {
+                            let _ = SetWindowTextW(state.hwnd_status, PCWSTR(wt.as_ptr()));
+                            let _ = InvalidateRect(state.hwnd_status, None, true);
+                            let _ = InvalidateRect(hwnd, Some(&bar_rc), false);
+                        }
                     }
                 }
                 LRESULT(0)
@@ -2083,8 +1998,11 @@ mod win_impl {
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
-            let win_w = 520;
-            let win_h = 384;
+            let (win_w, win_h) = if mode == AppMode::Uninstall {
+                (460, 214)
+            } else {
+                (520, 384)
+            };
             let pos_x = ((screen_w - win_w) / 2).max(40);
             let pos_y = ((screen_h - win_h) / 2).max(40);
 
