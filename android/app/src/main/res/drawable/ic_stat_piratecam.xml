@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Pirate tricorne hat silhouette with clean notch -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M9.6,2.2 C9.0,2.2 8.2,3.4 7.7,4.8 C6.1,5.2 3.1,5.6 2.1,6.4 C1.5,6.9 2.3,7.9 4.2,8.4 L19.8,8.4 C21.7,7.9 22.5,6.9 21.9,6.4 C20.9,5.6 17.9,5.2 16.3,4.8 C15.8,3.4 15.0,2.2 14.4,2.2 C13.8,2.2 13.3,3.5 12.0,3.5 C10.7,3.5 10.2,2.2 9.6,2.2 Z" />
+    <!-- Flowing bandana tie at right -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M18.6,8.8 L22.0,10.5 L20.4,11.6 L21.7,13.3 L18.2,11.2 Z" />
+    <!-- Webcam body with cut-out lens ring & pedestal stand (evenodd fillRule keeps aperture transparent) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M5.6,9.4 L18.4,9.4 A6.8,6.8 0 1,1 5.6,9.4 Z M12.0,11.6 A3.3,3.3 0 1,0 12.0,18.2 A3.3,3.3 0 1,0 12.0,11.6 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M10.4,20.0 L13.6,20.0 L14.4,21.0 L16.2,21.0 A0.8,0.8 0 0,1 16.2,22.5 L7.8,22.5 A0.8,0.8 0 0,1 7.8,21.0 L9.6,21.0 Z" />
+</vector>

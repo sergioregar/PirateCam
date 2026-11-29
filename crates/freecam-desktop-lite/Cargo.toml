@@ -1,0 +1,40 @@
+[package]
+name = "freecam-desktop-lite"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "PirateCam Lite: Pure Native Win32 GDI webcam receiver (<1-3% GPU, 0% GPU when preview off/minimized) with 120 FPS zero-delay MediaFoundation + AVX2 + DirectShow VCam engine."
+
+[dependencies]
+freecam-protocol.workspace = true
+freecam-transport.workspace = true
+freecam-vcam = { path = "../freecam-vcam" }
+
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+anyhow.workspace = true
+
+cpal = "0.15"
+openh264 = "0.6"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.58"

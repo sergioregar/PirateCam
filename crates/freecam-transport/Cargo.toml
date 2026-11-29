@@ -1,0 +1,22 @@
+[package]
+name = "freecam-transport"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Low-latency USB (ADB), LAN/Wi-Fi Direct, and E2EE Public Network (P2P + Relay) transport for FreeCamHD."
+
+[dependencies]
+freecam-protocol.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+chacha20poly1305.workspace = true
+x25519-dalek.workspace = true
+sha2.workspace = true
+hkdf.workspace = true
+parking_lot.workspace = true

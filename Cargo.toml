@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/freecam-protocol",
+    "crates/freecam-transport",
+    "crates/freecam-relay",
+    "crates/freecam-vcam",
+    "crates/freecam-desktop",
+    "crates/freecam-desktop-lite",
+    "crates/freecam-installer",
+    "crates/freecam-android",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+authors = ["PirateCam Contributors"]
+license = "MIT"
+
+[workspace.dependencies]
+freecam-protocol = { path = "crates/freecam-protocol" }
+freecam-transport = { path = "crates/freecam-transport" }
+
+tokio = { version = "1.44", features = ["full"] }
+bytes = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+rand = "0.8"
+chacha20poly1305 = "0.10"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+sha2 = "0.10"
+hkdf = "0.12"
+clap = { version = "4.5", features = ["derive"] }
+parking_lot = "0.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

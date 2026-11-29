@@ -1,0 +1,2 @@
+-keep class com.freecamhd.android.bridge.RustNativeBridge { *; }
+-keep interface com.freecamhd.android.bridge.NativeEventListener { *; }

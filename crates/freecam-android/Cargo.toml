@@ -1,0 +1,21 @@
+[package]
+name = "freecam-android"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Rust native core (libfreecam_android.so) for FreeCamHD Android: zero-copy JNI media framing, E2EE USB/Wi-Fi Direct/Public Network transport."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+freecam-protocol.workspace = true
+freecam-transport.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+jni = "0.21"

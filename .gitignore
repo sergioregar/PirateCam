@@ -1,0 +1,31 @@
+# Rust / Build Artifacts
+/target/
+/dist/
+/dist-lite/
+**/*.rs.bk
+*.pdb
+*.old.*
+*.log
+
+# Android Gradle & Local Secrets
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/app/src/main/jniLibs/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Environment & Secrets
+.env
+.env.*
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

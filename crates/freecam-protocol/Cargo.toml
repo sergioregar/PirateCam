@@ -1,0 +1,13 @@
+[package]
+name = "freecam-protocol"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared binary wire framing, Android Camera2 capability schema, control protocol, and shared-memory IPC layout for FreeCamHD."
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
