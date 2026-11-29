@@ -71,12 +71,13 @@ mod win_tray {
         CS_DROPSHADOW, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
         DestroyWindow, DispatchMessageW, EnumWindows, GWLP_USERDATA, GetClientRect, GetCursorPos,
         GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON,
-        HWND_MESSAGE, ICONINFO, IDC_ARROW, IsIconic, LoadCursorW, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
-        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WM_ACTIVATE, WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_USER, WNDCLASSW,
-        WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        HWND_MESSAGE, ICONINFO, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
+        SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WA_INACTIVE,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+        WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
     };
     use windows_core::{PCWSTR, w};
 
@@ -185,6 +186,7 @@ mod win_tray {
 
     struct TrayWindowState {
         actions: Arc<Mutex<VecDeque<TrayAction>>>,
+        quit_requested: Arc<AtomicBool>,
         repaint_ctx: Option<egui::Context>,
         hinst: HINSTANCE,
         popup_hwnd: AtomicIsize,
@@ -192,11 +194,21 @@ mod win_tray {
 
     impl TrayWindowState {
         fn push_action(&self, action: TrayAction) {
+            if action == TrayAction::QuitApp {
+                self.quit_requested.store(true, Ordering::SeqCst);
+            }
             if let Ok(mut q) = self.actions.lock() {
                 q.push_back(action);
             }
             if let Some(ref ctx) = self.repaint_ctx {
                 ctx.request_repaint();
+            }
+            if action == TrayAction::QuitApp {
+                if let Some(raw) = find_main_hwnd() {
+                    unsafe {
+                        let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
             }
         }
 
@@ -566,6 +578,7 @@ mod win_tray {
                     match ev {
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                             state.close_popup();
+                            set_main_window_hidden(None, false);
                             state.push_action(TrayAction::ShowWindow);
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -593,16 +606,19 @@ mod win_tray {
     pub struct SystemTray {
         msg_hwnd: Arc<AtomicIsize>,
         actions: Arc<Mutex<VecDeque<TrayAction>>>,
+        quit_requested: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl SystemTray {
         pub fn new(repaint_ctx: Option<egui::Context>) -> Option<Self> {
             let actions = Arc::new(Mutex::new(VecDeque::new()));
+            let quit_requested = Arc::new(AtomicBool::new(false));
             let msg_hwnd = Arc::new(AtomicIsize::new(0));
             let (tx, rx) = std::sync::mpsc::channel::<bool>();
 
             let actions_bg = Arc::clone(&actions);
+            let quit_bg = Arc::clone(&quit_requested);
             let hwnd_bg = Arc::clone(&msg_hwnd);
 
             let thread = std::thread::Builder::new()
@@ -655,6 +671,7 @@ mod win_tray {
 
                     let state = Box::new(TrayWindowState {
                         actions: actions_bg,
+                        quit_requested: quit_bg,
                         repaint_ctx,
                         hinst,
                         popup_hwnd: AtomicIsize::new(0),
@@ -722,12 +739,17 @@ mod win_tray {
                 Some(Self {
                     msg_hwnd,
                     actions,
+                    quit_requested,
                     thread: Some(thread),
                 })
             } else {
                 let _ = thread.join();
                 None
             }
+        }
+
+        pub fn is_quit_requested(&self) -> bool {
+            self.quit_requested.load(Ordering::SeqCst)
         }
 
         #[allow(dead_code)]
@@ -804,6 +826,13 @@ mod win_tray {
             );
         }
         if found != 0 { Some(found) } else { None }
+    }
+
+    pub fn is_main_window_visible(hwnd_raw: Option<isize>) -> bool {
+        let Some(raw) = hwnd_raw.or_else(find_main_hwnd) else {
+            return false;
+        };
+        unsafe { IsWindowVisible(HWND(raw as *mut _)).as_bool() }
     }
 
     pub fn set_main_window_hidden(hwnd_raw: Option<isize>, hide: bool) {
@@ -939,8 +968,8 @@ mod win_tray {
 
 #[cfg(windows)]
 pub use win_tray::{
-    SystemTray, TrayAction, check_vcam_registration, find_main_hwnd, register_vcam_elevated,
-    set_main_window_hidden,
+    SystemTray, TrayAction, check_vcam_registration, find_main_hwnd, is_main_window_visible,
+    register_vcam_elevated, set_main_window_hidden,
 };
 
 #[cfg(not(windows))]
@@ -955,6 +984,9 @@ mod fallback_tray {
         pub fn new(_: Option<egui::Context>) -> Option<Self> {
             None
         }
+        pub fn is_quit_requested(&self) -> bool {
+            false
+        }
         #[allow(dead_code)]
         pub fn update_tooltip(&self, _: &str) {}
         pub fn poll(&self) -> Option<TrayAction> {
@@ -963,6 +995,9 @@ mod fallback_tray {
     }
     pub fn find_main_hwnd() -> Option<isize> {
         None
+    }
+    pub fn is_main_window_visible(_: Option<isize>) -> bool {
+        true
     }
     pub fn set_main_window_hidden(_: Option<isize>, _: bool) {}
     pub fn check_vcam_registration() -> (bool, String) {

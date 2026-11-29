@@ -228,7 +228,7 @@ impl FreeCamDesktopApp {
             tray: crate::tray::SystemTray::new(Some(cc.egui_ctx.clone())),
             main_hwnd: None,
             hidden_to_tray: false,
-            close_to_tray: true,
+            close_to_tray: false,
             quitting: false,
             vcam_registered: crate::tray::check_vcam_registration(),
             started_at: Instant::now(),
@@ -543,16 +543,25 @@ impl eframe::App for FreeCamDesktopApp {
         if self.main_hwnd.is_none() {
             self.main_hwnd = crate::tray::find_main_hwnd();
         }
+        if self.hidden_to_tray && crate::tray::is_main_window_visible(self.main_hwnd) {
+            self.hidden_to_tray = false;
+            self.ctrl.window_minimized.store(false, Ordering::Relaxed);
+        }
         if !self.did_startup_trim && self.started_at.elapsed() >= Duration::from_millis(2500) {
             self.did_startup_trim = true;
             crate::session::trim_working_set();
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            if self.close_to_tray && self.tray.is_some() {
+            let tray_quit = self
+                .tray
+                .as_ref()
+                .is_some_and(|t| t.is_quit_requested());
+            if self.close_to_tray && !tray_quit && self.tray.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.set_hidden_to_tray(true, ctx);
             } else {
+                self.quitting = true;
                 self.ctrl.disconnect();
                 self.tray.take();
             }
@@ -1441,6 +1450,11 @@ impl eframe::App for FreeCamDesktopApp {
         if self.show_update_modal {
             self.render_update_modal(ctx, &update_state);
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.ctrl.disconnect();
+        self.tray.take();
     }
 }
 
