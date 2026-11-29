@@ -35,7 +35,6 @@ mod win_tray {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::thread::JoinHandle;
 
     use windows::Win32::Foundation::{
         BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -73,11 +72,11 @@ mod win_tray {
         GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON,
         HWND_MESSAGE, ICONINFO, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW, MSG,
         PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-        SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WA_INACTIVE,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-        WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ShowWindowAsync,
+        WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CONTEXTMENU,
+        WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_PAINT, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
     use windows_core::{PCWSTR, w};
 
@@ -106,6 +105,21 @@ mod win_tray {
 
     fn scale_px(px: i32, dpi: u32) -> i32 {
         (px * dpi as i32 + 48) / 96
+    }
+
+    fn delete_tray_icon_once(hwnd_raw: isize, icon_removed: &AtomicBool) {
+        if hwnd_raw == 0 || icon_removed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let del_nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(hwnd_raw as *mut _),
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &del_nid);
+        }
     }
 
     fn make_menu_font(dpi: u32) -> HFONT {
@@ -185,30 +199,54 @@ mod win_tray {
     }
 
     struct TrayWindowState {
+        msg_hwnd: isize,
         actions: Arc<Mutex<VecDeque<TrayAction>>>,
         quit_requested: Arc<AtomicBool>,
+        icon_removed: Arc<AtomicBool>,
         repaint_ctx: Option<egui::Context>,
         hinst: HINSTANCE,
         popup_hwnd: AtomicIsize,
     }
 
     impl TrayWindowState {
-        fn push_action(&self, action: TrayAction) {
-            if action == TrayAction::QuitApp {
-                self.quit_requested.store(true, Ordering::SeqCst);
-            }
+        fn push_show_window(&self) {
             if let Ok(mut q) = self.actions.lock() {
-                q.push_back(action);
+                q.push_back(TrayAction::ShowWindow);
             }
             if let Some(ref ctx) = self.repaint_ctx {
                 ctx.request_repaint();
             }
-            if action == TrayAction::QuitApp {
-                if let Some(raw) = find_main_hwnd() {
-                    unsafe {
-                        let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+            // Use ShowWindowAsync (never blocking cross-thread ShowWindow) so tray thread cannot deadlock
+            if let Some(raw) = find_main_hwnd() {
+                let hwnd = HWND(raw as *mut _);
+                unsafe {
+                    let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                     }
+                    let _ = SetForegroundWindow(hwnd);
                 }
+            }
+        }
+
+        /// Must be called ONLY AFTER the popup window has already been destroyed,
+        /// so no synchronous cross-thread WM_ACTIVATE message can collide with app shutdown.
+        fn trigger_quit(&self) {
+            delete_tray_icon_once(self.msg_hwnd, &self.icon_removed);
+            self.quit_requested.store(true, Ordering::SeqCst);
+            if let Ok(mut q) = self.actions.lock() {
+                q.push_back(TrayAction::QuitApp);
+            }
+            if let Some(ref ctx) = self.repaint_ctx {
+                ctx.request_repaint();
+            }
+            if let Some(raw) = find_main_hwnd() {
+                unsafe {
+                    let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            unsafe {
+                PostQuitMessage(0);
             }
         }
 
@@ -228,6 +266,7 @@ mod win_tray {
         font: HFONT,
         hovered: AtomicBool,
         pressed: AtomicBool,
+        closing: AtomicBool,
     }
 
     fn quit_item_rect(client: &RECT, dpi: u32) -> RECT {
@@ -242,6 +281,23 @@ mod win_tray {
 
     fn pt_in_rect(rc: &RECT, x: i32, y: i32) -> bool {
         x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+    }
+
+    /// Safely destroys the popup first (guarding against recursive WM_ACTIVATE), then optionally triggers Quit.
+    fn dismiss_popup(hwnd: HWND, pstate: &PopupMenuState, should_quit: bool) {
+        if pstate.closing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let tray_state_ptr = pstate.tray_state;
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        // `pstate` is freed by WM_DESTROY inside DestroyWindow above — do not touch `pstate` below.
+        if should_quit && !tray_state_ptr.is_null() {
+            unsafe {
+                (*tray_state_ptr).trigger_quit();
+            }
+        }
     }
 
     unsafe extern "system" fn popup_menu_wnd_proc(
@@ -390,44 +446,29 @@ mod win_tray {
                         let _ = GetClientRect(hwnd, &mut client);
                     }
                     let item_rc = quit_item_rect(&client, pstate.dpi);
-                    if pt_in_rect(&item_rc, x, y) && !pstate.tray_state.is_null() {
-                        unsafe {
-                            (*pstate.tray_state).push_action(TrayAction::QuitApp);
-                        }
-                    }
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
+                    let clicked_quit = pt_in_rect(&item_rc, x, y);
+                    dismiss_popup(hwnd, pstate, clicked_quit);
                 }
                 LRESULT(0)
             }
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
-                if vk == VK_ESCAPE.0 {
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
+                if vk == VK_ESCAPE.0 && !ptr.is_null() {
+                    let pstate = unsafe { &*ptr };
+                    dismiss_popup(hwnd, pstate, false);
                     return LRESULT(0);
                 }
                 if (vk == VK_RETURN.0 || vk == VK_SPACE.0) && !ptr.is_null() {
                     let pstate = unsafe { &*ptr };
-                    if !pstate.tray_state.is_null() {
-                        unsafe {
-                            (*pstate.tray_state).push_action(TrayAction::QuitApp);
-                        }
-                    }
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
+                    dismiss_popup(hwnd, pstate, true);
                     return LRESULT(0);
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_ACTIVATE => {
-                if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize {
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
+                if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize && !ptr.is_null() {
+                    let pstate = unsafe { &*ptr };
+                    dismiss_popup(hwnd, pstate, false);
                 }
                 LRESULT(0)
             }
@@ -545,6 +586,7 @@ mod win_tray {
                 font: make_menu_font(dpi),
                 hovered: AtomicBool::new(false),
                 pressed: AtomicBool::new(false),
+                closing: AtomicBool::new(false),
             });
             SetWindowLongPtrW(popup, GWLP_USERDATA, Box::into_raw(pstate) as isize);
             state.popup_hwnd.store(popup.0 as isize, Ordering::SeqCst);
@@ -578,8 +620,7 @@ mod win_tray {
                     match ev {
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                             state.close_popup();
-                            set_main_window_hidden(None, false);
-                            state.push_action(TrayAction::ShowWindow);
+                            state.push_show_window();
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
                             show_quit_context_menu(state);
@@ -607,21 +648,23 @@ mod win_tray {
         msg_hwnd: Arc<AtomicIsize>,
         actions: Arc<Mutex<VecDeque<TrayAction>>>,
         quit_requested: Arc<AtomicBool>,
-        thread: Option<JoinHandle<()>>,
+        icon_removed: Arc<AtomicBool>,
     }
 
     impl SystemTray {
         pub fn new(repaint_ctx: Option<egui::Context>) -> Option<Self> {
             let actions = Arc::new(Mutex::new(VecDeque::new()));
             let quit_requested = Arc::new(AtomicBool::new(false));
+            let icon_removed = Arc::new(AtomicBool::new(false));
             let msg_hwnd = Arc::new(AtomicIsize::new(0));
             let (tx, rx) = std::sync::mpsc::channel::<bool>();
 
             let actions_bg = Arc::clone(&actions);
             let quit_bg = Arc::clone(&quit_requested);
+            let removed_bg = Arc::clone(&icon_removed);
             let hwnd_bg = Arc::clone(&msg_hwnd);
 
-            let thread = std::thread::Builder::new()
+            let spawn_ok = std::thread::Builder::new()
                 .name("piratecam-tray".into())
                 .spawn(move || {
                     let hmod = match unsafe { GetModuleHandleW(None) } {
@@ -670,8 +713,10 @@ mod win_tray {
                         .and_then(|(rgba, w, h)| create_hicon_from_rgba(&rgba, w, h));
 
                     let state = Box::new(TrayWindowState {
+                        msg_hwnd: hwnd.0 as isize,
                         actions: actions_bg,
                         quit_requested: quit_bg,
+                        icon_removed: Arc::clone(&removed_bg),
                         repaint_ctx,
                         hinst,
                         popup_hwnd: AtomicIsize::new(0),
@@ -713,17 +758,12 @@ mod win_tray {
                         }
                     }
 
+                    hwnd_bg.store(0, Ordering::SeqCst);
+                    if added {
+                        delete_tray_icon_once(hwnd.0 as isize, &removed_bg);
+                    }
                     unsafe {
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                        if added {
-                            let del_nid = NOTIFYICONDATAW {
-                                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                                hWnd: hwnd,
-                                uID: 1,
-                                ..Default::default()
-                            };
-                            let _ = Shell_NotifyIconW(NIM_DELETE, &del_nid);
-                        }
                         if let Some(icon) = hicon {
                             let _ = DestroyIcon(icon);
                         }
@@ -731,19 +771,17 @@ mod win_tray {
                         boxed_state.close_popup();
                         let _ = DestroyWindow(hwnd);
                     }
-                    hwnd_bg.store(0, Ordering::SeqCst);
                 })
-                .ok()?;
+                .is_ok();
 
-            if rx.recv().unwrap_or(false) {
+            if spawn_ok && rx.recv().unwrap_or(false) {
                 Some(Self {
                     msg_hwnd,
                     actions,
                     quit_requested,
-                    thread: Some(thread),
+                    icon_removed,
                 })
             } else {
-                let _ = thread.join();
                 None
             }
         }
@@ -755,7 +793,7 @@ mod win_tray {
         #[allow(dead_code)]
         pub fn update_tooltip(&self, status_text: &str) {
             let raw = self.msg_hwnd.load(Ordering::SeqCst);
-            if raw == 0 {
+            if raw == 0 || self.icon_removed.load(Ordering::SeqCst) {
                 return;
             }
             let mut nid = NOTIFYICONDATAW {
@@ -780,8 +818,11 @@ mod win_tray {
 
     impl Drop for SystemTray {
         fn drop(&mut self) {
-            let raw = self.msg_hwnd.load(Ordering::SeqCst);
+            // Remove the tray icon immediately without ever calling thread::join()
+            // on the main Win32 UI thread (which would deadlock with cross-thread DestroyWindow).
+            let raw = self.msg_hwnd.swap(0, Ordering::SeqCst);
             if raw != 0 {
+                delete_tray_icon_once(raw, &self.icon_removed);
                 unsafe {
                     let _ = PostMessageW(
                         HWND(raw as *mut _),
@@ -790,9 +831,6 @@ mod win_tray {
                         LPARAM(0),
                     );
                 }
-            }
-            if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
             }
         }
     }
