@@ -1,32 +1,34 @@
 //! Native Win32 System Tray integration & Virtual Camera registration utilities.
 
-/// Pure helper: converts straight RGBA8 pixels to premultiplied BGRA8 for Win32 32bpp ARGB menu bitmaps.
-pub(crate) fn premultiply_rgba_to_bgra(rgba: &[u8], dst_bgra: &mut [u8]) {
-    for (s, d) in rgba.chunks_exact(4).zip(dst_bgra.chunks_exact_mut(4)) {
-        let a = s[3] as u32;
-        d[0] = ((s[2] as u32 * a + 127) / 255) as u8;
-        d[1] = ((s[1] as u32 * a + 127) / 255) as u8;
-        d[2] = ((s[0] as u32 * a + 127) / 255) as u8;
-        d[3] = s[3];
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMenuEntry {
-    Header(&'static str),
-    Separator,
     Quit(&'static str),
 }
 
-pub(crate) const TRAY_MENU_LAYOUT: &[TrayMenuEntry] = &[
-    TrayMenuEntry::Header("PirateCam"),
-    TrayMenuEntry::Separator,
-    TrayMenuEntry::Quit("Quit PirateCam"),
-];
+pub(crate) const TRAY_MENU_LAYOUT: &[TrayMenuEntry] = &[TrayMenuEntry::Quit("Quit")];
+
+/// Pure helper: clamps the popup rectangle inside a monitor work area so it never clips off-screen.
+pub(crate) fn clamp_popup_origin(
+    cursor_x: i32,
+    cursor_y: i32,
+    win_w: i32,
+    win_h: i32,
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+) -> (i32, i32) {
+    let margin = 6;
+    let max_x = (work_right - win_w - margin).max(work_left + margin);
+    let max_y = (work_bottom - win_h - margin).max(work_top + margin);
+    let x = cursor_x.clamp(work_left + margin, max_x);
+    let y = (cursor_y - win_h - 6).clamp(work_top + margin, max_y);
+    (x, y)
+}
 
 #[cfg(windows)]
 mod win_tray {
-    use super::{TRAY_MENU_LAYOUT, TrayMenuEntry, premultiply_rgba_to_bgra};
+    use super::{TRAY_MENU_LAYOUT, TrayMenuEntry, clamp_popup_origin};
     use std::collections::VecDeque;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -35,39 +37,57 @@ mod win_tray {
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
-    use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-        DeleteObject, HBITMAP,
+    use windows::Win32::Foundation::{
+        BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        CreateBitmap, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+        DrawTextW, EndPaint, FF_SWISS, FillRect, GetMonitorInfoW, HBITMAP, HFONT, InvalidateRect,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+        PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
         HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
         RegQueryValueExW,
     };
     use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN, VK_SPACE,
+    };
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         ShellExecuteW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-        DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GWLP_USERDATA, GetCursorPos,
+        CS_DROPSHADOW, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyWindow, DispatchMessageW, EnumWindows, GWLP_USERDATA, GetClientRect, GetCursorPos,
         GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON,
-        HWND_MESSAGE, ICONINFO, InsertMenuItemW, IsIconic, MENUINFO, MENUITEMINFOW, MFS_DISABLED,
-        MFS_ENABLED, MFS_GRAYED, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
-        MIIM_STRING, MIM_STYLE, MNS_CHECKORBMP, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassW, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-        SetMenuInfo, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+        HWND_MESSAGE, ICONINFO, IDC_ARROW, IsIconic, LoadCursorW, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_ACTIVATE, WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+        WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
-    use windows_core::{PCSTR, PCWSTR, PWSTR, w};
+    use windows_core::{PCWSTR, w};
 
     const WM_TRAYICON: u32 = WM_USER + 42;
     const WM_TRAY_SHUTDOWN: u32 = WM_USER + 43;
-    const TRAY_CMD_HEADER: u32 = 1000;
-    const TRAY_CMD_QUIT: u32 = 1003;
+
+    // BGR COLORREF values matching Windows 11 / Discord dark floating menu
+    const MENU_BG: u32 = 0x0022_1F1F; // #1F1F22
+    const MENU_HOVER: u32 = 0x0037_3131; // #313137
+    const MENU_PRESSED: u32 = 0x0044_3D3D; // #3D3D44
+    const MENU_TEXT: u32 = 0x00FF_FFFF; // #FFFFFF
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum TrayAction {
@@ -79,21 +99,34 @@ mod win_tray {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    /// Enables native Windows 10/11 dark-mode rounded popup menus (matching Discord's tray menu).
-    fn enable_win_dark_menus() {
+    fn wide_chars(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().collect()
+    }
+
+    fn scale_px(px: i32, dpi: u32) -> i32 {
+        (px * dpi as i32 + 48) / 96
+    }
+
+    fn make_menu_font(dpi: u32) -> HFONT {
+        let height = -((10 * dpi as i32) / 72);
+        let face = wide_null("Segoe UI");
         unsafe {
-            if let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) {
-                // Ordinal 135: SetPreferredAppMode(ForceDark = 2)
-                if let Some(proc_fn) = GetProcAddress(uxtheme, PCSTR(135usize as *const u8)) {
-                    let set_preferred: extern "system" fn(i32) -> i32 = std::mem::transmute(proc_fn);
-                    let _ = set_preferred(2);
-                }
-                // Ordinal 136: FlushMenuThemes()
-                if let Some(proc_fn) = GetProcAddress(uxtheme, PCSTR(136usize as *const u8)) {
-                    let flush: extern "system" fn() = std::mem::transmute(proc_fn);
-                    flush();
-                }
-            }
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                PCWSTR(face.as_ptr()),
+            )
         }
     }
 
@@ -150,44 +183,11 @@ mod win_tray {
         icon
     }
 
-    /// Creates a 32bpp premultiplied ARGB `HBITMAP` for crisp transparent icons inside Win32 menus.
-    fn create_premultiplied_hbitmap_from_rgba(
-        rgba: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Option<HBITMAP> {
-        if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
-            return None;
-        }
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = width as i32;
-        bmi.bmiHeader.biHeight = -(height as i32); // top-down DIB
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB.0;
-
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hbm: HBITMAP = unsafe {
-            CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?
-        };
-        if bits.is_null() {
-            unsafe {
-                let _ = DeleteObject(hbm);
-            }
-            return None;
-        }
-        let px_count = (width as usize) * (height as usize);
-        let dst = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, px_count * 4) };
-        premultiply_rgba_to_bgra(&rgba[..px_count * 4], dst);
-        Some(hbm)
-    }
-
     struct TrayWindowState {
         actions: Arc<Mutex<VecDeque<TrayAction>>>,
         repaint_ctx: Option<egui::Context>,
-        hbm_menu_icon: Option<HBITMAP>,
-        menu_open: AtomicBool,
+        hinst: HINSTANCE,
+        popup_hwnd: AtomicIsize,
     }
 
     impl TrayWindowState {
@@ -199,98 +199,355 @@ mod win_tray {
                 ctx.request_repaint();
             }
         }
-    }
 
-    fn show_quit_context_menu(hwnd: HWND, state: &TrayWindowState) {
-        if state.menu_open.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        unsafe {
-            let Ok(hmenu) = CreatePopupMenu() else {
-                state.menu_open.store(false, Ordering::SeqCst);
-                return;
-            };
-
-            // Collapse checkmark + bitmap gutter into one crisp column (matches Discord's tray menu)
-            let mi = MENUINFO {
-                cbSize: std::mem::size_of::<MENUINFO>() as u32,
-                fMask: MIM_STYLE,
-                dwStyle: MNS_CHECKORBMP,
-                ..Default::default()
-            };
-            let _ = SetMenuInfo(hmenu, &mi);
-
-            let mut wide_buffers: Vec<Vec<u16>> = Vec::with_capacity(TRAY_MENU_LAYOUT.len());
-            for (idx, entry) in TRAY_MENU_LAYOUT.iter().enumerate() {
-                match *entry {
-                    TrayMenuEntry::Header(label) => {
-                        wide_buffers.push(wide_null(label));
-                        let buf = wide_buffers.last_mut().unwrap();
-                        let mut fmask = MIIM_ID | MIIM_STRING | MIIM_STATE;
-                        if state.hbm_menu_icon.is_some() {
-                            fmask |= MIIM_BITMAP;
-                        }
-                        let mii = MENUITEMINFOW {
-                            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                            fMask: fmask,
-                            wID: TRAY_CMD_HEADER,
-                            fState: MFS_DISABLED | MFS_GRAYED,
-                            dwTypeData: PWSTR(buf.as_mut_ptr()),
-                            cch: label.encode_utf16().count() as u32,
-                            hbmpItem: state.hbm_menu_icon.unwrap_or_default(),
-                            ..Default::default()
-                        };
-                        let _ = InsertMenuItemW(hmenu, idx as u32, true, &mii);
-                    }
-                    TrayMenuEntry::Separator => {
-                        let mii = MENUITEMINFOW {
-                            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                            fMask: MIIM_FTYPE,
-                            fType: MFT_SEPARATOR,
-                            ..Default::default()
-                        };
-                        let _ = InsertMenuItemW(hmenu, idx as u32, true, &mii);
-                    }
-                    TrayMenuEntry::Quit(label) => {
-                        wide_buffers.push(wide_null(label));
-                        let buf = wide_buffers.last_mut().unwrap();
-                        let mii = MENUITEMINFOW {
-                            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                            fMask: MIIM_ID | MIIM_STRING | MIIM_STATE,
-                            wID: TRAY_CMD_QUIT,
-                            fState: MFS_ENABLED,
-                            dwTypeData: PWSTR(buf.as_mut_ptr()),
-                            cch: label.encode_utf16().count() as u32,
-                            ..Default::default()
-                        };
-                        let _ = InsertMenuItemW(hmenu, idx as u32, true, &mii);
-                    }
+        fn close_popup(&self) {
+            let raw = self.popup_hwnd.swap(0, Ordering::SeqCst);
+            if raw != 0 {
+                unsafe {
+                    let _ = DestroyWindow(HWND(raw as *mut _));
                 }
             }
+        }
+    }
+
+    struct PopupMenuState {
+        tray_state: *const TrayWindowState,
+        dpi: u32,
+        font: HFONT,
+        hovered: AtomicBool,
+        pressed: AtomicBool,
+    }
+
+    fn quit_item_rect(client: &RECT, dpi: u32) -> RECT {
+        let pad = scale_px(5, dpi);
+        RECT {
+            left: client.left + pad,
+            top: client.top + pad,
+            right: client.right - pad,
+            bottom: client.bottom - pad,
+        }
+    }
+
+    fn pt_in_rect(rc: &RECT, x: i32, y: i32) -> bool {
+        x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+    }
+
+    unsafe extern "system" fn popup_menu_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupMenuState };
+        match msg {
+            WM_PAINT => {
+                if ptr.is_null() {
+                    return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                }
+                let pstate = unsafe { &*ptr };
+                let mut ps = PAINTSTRUCT::default();
+                let mut client = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut client);
+                    let hdc = BeginPaint(hwnd, &mut ps);
+
+                    let bg_brush = CreateSolidBrush(COLORREF(MENU_BG));
+                    FillRect(hdc, &client, bg_brush);
+                    let _ = DeleteObject(bg_brush);
+
+                    let item_rc = quit_item_rect(&client, pstate.dpi);
+                    let is_hovered = pstate.hovered.load(Ordering::SeqCst);
+                    let is_pressed = pstate.pressed.load(Ordering::SeqCst);
+                    if is_hovered || is_pressed {
+                        let fill_col = if is_pressed { MENU_PRESSED } else { MENU_HOVER };
+                        let pill_brush = CreateSolidBrush(COLORREF(fill_col));
+                        let pill_pen = CreatePen(PS_SOLID, 1, COLORREF(fill_col));
+                        let ob = SelectObject(hdc, pill_brush);
+                        let op = SelectObject(hdc, pill_pen);
+                        let r = scale_px(6, pstate.dpi);
+                        let _ = RoundRect(
+                            hdc,
+                            item_rc.left,
+                            item_rc.top,
+                            item_rc.right,
+                            item_rc.bottom,
+                            r,
+                            r,
+                        );
+                        SelectObject(hdc, ob);
+                        SelectObject(hdc, op);
+                        let _ = DeleteObject(pill_brush);
+                        let _ = DeleteObject(pill_pen);
+                    }
+
+                    let old_f = SelectObject(hdc, pstate.font);
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, COLORREF(MENU_TEXT));
+                    let label = match TRAY_MENU_LAYOUT.first() {
+                        Some(TrayMenuEntry::Quit(s)) => *s,
+                        None => "Quit",
+                    };
+                    let mut w_label = wide_chars(label);
+                    let mut text_rc = RECT {
+                        left: item_rc.left + scale_px(14, pstate.dpi),
+                        top: item_rc.top,
+                        right: item_rc.right - scale_px(10, pstate.dpi),
+                        bottom: item_rc.bottom,
+                    };
+                    DrawTextW(
+                        hdc,
+                        &mut w_label,
+                        &mut text_rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    SelectObject(hdc, old_f);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                if !ptr.is_null() {
+                    let pstate = unsafe { &*ptr };
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut client = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut client);
+                    }
+                    let item_rc = quit_item_rect(&client, pstate.dpi);
+                    let inside = pt_in_rect(&item_rc, x, y);
+                    let prev = pstate.hovered.swap(inside, Ordering::SeqCst);
+                    if inside && !prev {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe {
+                            let _ = TrackMouseEvent(&mut tme);
+                        }
+                    }
+                    if inside != prev {
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                if !ptr.is_null() {
+                    let pstate = unsafe { &*ptr };
+                    let was_h = pstate.hovered.swap(false, Ordering::SeqCst);
+                    let was_p = pstate.pressed.swap(false, Ordering::SeqCst);
+                    if was_h || was_p {
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                if !ptr.is_null() {
+                    let pstate = unsafe { &*ptr };
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut client = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut client);
+                    }
+                    let item_rc = quit_item_rect(&client, pstate.dpi);
+                    if pt_in_rect(&item_rc, x, y) {
+                        pstate.pressed.store(true, Ordering::SeqCst);
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP => {
+                if !ptr.is_null() {
+                    let pstate = unsafe { &*ptr };
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut client = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut client);
+                    }
+                    let item_rc = quit_item_rect(&client, pstate.dpi);
+                    if pt_in_rect(&item_rc, x, y) && !pstate.tray_state.is_null() {
+                        unsafe {
+                            (*pstate.tray_state).push_action(TrayAction::QuitApp);
+                        }
+                    }
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                if (vk == VK_RETURN.0 || vk == VK_SPACE.0) && !ptr.is_null() {
+                    let pstate = unsafe { &*ptr };
+                    if !pstate.tray_state.is_null() {
+                        unsafe {
+                            (*pstate.tray_state).push_action(TrayAction::QuitApp);
+                        }
+                    }
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                if !ptr.is_null() {
+                    let pstate = unsafe { Box::from_raw(ptr) };
+                    if !pstate.tray_state.is_null() {
+                        let tstate = unsafe { &*pstate.tray_state };
+                        let _ = tstate.popup_hwnd.compare_exchange(
+                            hwnd.0 as isize,
+                            0,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                    }
+                    unsafe {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        let _ = DeleteObject(pstate.font);
+                    }
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn show_quit_context_menu(state: &TrayWindowState) {
+        state.close_popup();
+
+        let cls_name = w!("PirateCamTrayPopupMenuWnd");
+        unsafe {
+            let wc = WNDCLASSW {
+                style: CS_DROPSHADOW,
+                lpfnWndProc: Some(popup_menu_wnd_proc),
+                hInstance: state.hinst,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: cls_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(
-                hmenu,
-                TPM_LEFTALIGN
-                    | TPM_BOTTOMALIGN
-                    | TPM_RETURNCMD
-                    | TPM_NONOTIFY
-                    | TPM_RIGHTBUTTON,
+
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mi.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: GetSystemMetrics(SM_CXSCREEN),
+                    bottom: GetSystemMetrics(SM_CYSCREEN),
+                }
+            };
+
+            // Create offscreen first to query exact per-monitor DPI, then position cleanly
+            let Ok(popup) = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                cls_name,
+                w!(""),
+                WS_POPUP | WS_CLIPSIBLINGS,
+                0,
+                0,
+                140,
+                44,
+                None,
+                None,
+                state.hinst,
+                None,
+            ) else {
+                return;
+            };
+
+            let dpi = {
+                let d = GetDpiForWindow(popup);
+                if d == 0 { 96 } else { d }
+            };
+            let win_w = scale_px(136, dpi);
+            let win_h = scale_px(44, dpi);
+            let (x, y) = clamp_popup_origin(
                 pt.x,
                 pt.y,
-                0,
-                hwnd,
-                None,
+                win_w,
+                win_h,
+                work.left,
+                work.top,
+                work.right,
+                work.bottom,
             );
-            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(hmenu);
-            state.menu_open.store(false, Ordering::SeqCst);
 
-            if cmd.0 as u32 == TRAY_CMD_QUIT {
-                state.push_action(TrayAction::QuitApp);
-            }
+            // Windows 11 native dark rounded corners + dark DWM border
+            let dark_mode: BOOL = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                popup,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_mode as *const _ as *const _,
+                std::mem::size_of_val(&dark_mode) as u32,
+            );
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                popup,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+
+            let pstate = Box::new(PopupMenuState {
+                tray_state: state as *const TrayWindowState,
+                dpi,
+                font: make_menu_font(dpi),
+                hovered: AtomicBool::new(false),
+                pressed: AtomicBool::new(false),
+            });
+            SetWindowLongPtrW(popup, GWLP_USERDATA, Box::into_raw(pstate) as isize);
+            state.popup_hwnd.store(popup.0 as isize, Ordering::SeqCst);
+
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                popup,
+                None,
+                x,
+                y,
+                win_w,
+                win_h,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            );
+            let _ = ShowWindow(popup, SW_SHOW);
+            let _ = SetForegroundWindow(popup);
         }
     }
 
@@ -308,10 +565,11 @@ mod win_tray {
                     let ev = (lparam.0 as u32) & 0xFFFF;
                     match ev {
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                            state.close_popup();
                             state.push_action(TrayAction::ShowWindow);
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
-                            show_quit_context_menu(hwnd, state);
+                            show_quit_context_menu(state);
                         }
                         _ => {}
                     }
@@ -319,6 +577,10 @@ mod win_tray {
                 LRESULT(0)
             }
             WM_TRAY_SHUTDOWN => {
+                if !ptr.is_null() {
+                    let state = unsafe { &*ptr };
+                    state.close_popup();
+                }
                 unsafe {
                     PostQuitMessage(0);
                 }
@@ -346,8 +608,6 @@ mod win_tray {
             let thread = std::thread::Builder::new()
                 .name("piratecam-tray".into())
                 .spawn(move || {
-                    enable_win_dark_menus();
-
                     let hmod = match unsafe { GetModuleHandleW(None) } {
                         Ok(h) => h,
                         Err(_) => {
@@ -393,18 +653,11 @@ mod win_tray {
                     let hicon = crate::ui::decode_piratecam_logo_rgba(32)
                         .and_then(|(rgba, w, h)| create_hicon_from_rgba(&rgba, w, h));
 
-                    let menu_icon_px =
-                        (unsafe { GetSystemMetrics(SM_CXSMICON) }).clamp(16, 32) as u32;
-                    let hbm_menu_icon = crate::ui::decode_piratecam_logo_rgba(menu_icon_px)
-                        .and_then(|(rgba, w, h)| {
-                            create_premultiplied_hbitmap_from_rgba(&rgba, w, h)
-                        });
-
                     let state = Box::new(TrayWindowState {
                         actions: actions_bg,
                         repaint_ctx,
-                        hbm_menu_icon,
-                        menu_open: AtomicBool::new(false),
+                        hinst,
+                        popup_hwnd: AtomicIsize::new(0),
                     });
                     let state_ptr = Box::into_raw(state);
                     unsafe {
@@ -443,7 +696,6 @@ mod win_tray {
                         }
                     }
 
-                    // Clean up all Win32/GDI resources on the thread that created them
                     unsafe {
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         if added {
@@ -459,9 +711,7 @@ mod win_tray {
                             let _ = DestroyIcon(icon);
                         }
                         let boxed_state = Box::from_raw(state_ptr);
-                        if let Some(hbm) = boxed_state.hbm_menu_icon {
-                            let _ = DeleteObject(hbm);
-                        }
+                        boxed_state.close_popup();
                         let _ = DestroyWindow(hwnd);
                     }
                     hwnd_bg.store(0, Ordering::SeqCst);
@@ -728,32 +978,21 @@ pub use fallback_tray::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{TRAY_MENU_LAYOUT, TrayMenuEntry, premultiply_rgba_to_bgra};
+    use super::{TRAY_MENU_LAYOUT, TrayMenuEntry, clamp_popup_origin};
 
     #[test]
-    fn tray_menu_contains_header_divider_and_quit_only() {
-        assert_eq!(
-            TRAY_MENU_LAYOUT,
-            &[
-                TrayMenuEntry::Header("PirateCam"),
-                TrayMenuEntry::Separator,
-                TrayMenuEntry::Quit("Quit PirateCam"),
-            ]
-        );
+    fn tray_menu_contains_only_quit() {
+        assert_eq!(TRAY_MENU_LAYOUT, &[TrayMenuEntry::Quit("Quit")]);
     }
 
     #[test]
-    fn premultiply_rgba_to_bgra_handles_opaque_transparent_and_half_alpha() {
-        let src = [
-            255, 100, 50, 255, // opaque
-            200, 150, 100, 0,  // fully transparent
-            200, 100, 50, 128, // ~50% alpha
-        ];
-        let mut dst = [0u8; 12];
-        premultiply_rgba_to_bgra(&src, &mut dst);
+    fn popup_origin_clamps_inside_monitor_work_area() {
+        let (x, y) = clamp_popup_origin(1915, 1070, 136, 44, 0, 0, 1920, 1040);
+        assert_eq!(x, 1920 - 136 - 6);
+        assert_eq!(y, 1040 - 44 - 6);
 
-        assert_eq!(&dst[0..4], &[50, 100, 255, 255]);
-        assert_eq!(&dst[4..8], &[0, 0, 0, 0]);
-        assert_eq!(&dst[8..12], &[25, 50, 100, 128]);
+        let (x2, y2) = clamp_popup_origin(2, 10, 136, 44, 0, 0, 1920, 1040);
+        assert_eq!(x2, 6);
+        assert_eq!(y2, 6);
     }
 }
