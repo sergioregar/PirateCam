@@ -39,9 +39,16 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(
         Err(e) => return Err(TransportError::Io(e)),
     }
     let header = FrameHeader::decode(&hdr_buf)?;
-    let mut payload = BytesMut::zeroed(header.payload_len as usize);
-    if header.payload_len > 0 {
-        reader.read_exact(&mut payload).await?;
+    let len = header.payload_len as usize;
+    let mut payload = BytesMut::with_capacity(len);
+    if len > 0 {
+        let mut limited = AsyncReadExt::take(reader, len as u64);
+        while payload.len() < len {
+            let n = limited.read_buf(&mut payload).await?;
+            if n == 0 {
+                return Err(TransportError::Closed);
+            }
+        }
     }
     Ok(WireFrame {
         header,
@@ -241,7 +248,8 @@ pub fn spawn_tcp_session(
     cipher: Option<Arc<SessionCipher>>,
 ) -> (FrameSender, FrameReceiver) {
     let _ = stream.set_nodelay(true);
-    let (mut reader, mut writer) = stream.into_split();
+    let (raw_reader, mut writer) = stream.into_split();
+    let mut reader = tokio::io::BufReader::with_capacity(256 * 1024, raw_reader);
 
     let (control_tx, mut control_rx) = mpsc::channel::<WireFrame>(64);
     let media_queue = Arc::new(MediaQueue::new());

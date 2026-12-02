@@ -187,16 +187,21 @@ impl Drop for DecodedFrame {
 
 pub struct VideoDecoder {
     pool: Arc<FramePool>,
+    mjpeg_scratch: Vec<u8>,
     openh264: Option<openh264::decoder::Decoder>,
     openh264_init_tried: bool,
     #[cfg(windows)]
     mf_h264: Option<mf_decoder::MfVideoDecoder>,
     #[cfg(windows)]
-    mf_h264_failed: bool,
+    mf_h264_errors: u8,
+    #[cfg(windows)]
+    mf_h264_disable_hw: bool,
     #[cfg(windows)]
     mf_h265: Option<mf_decoder::MfVideoDecoder>,
     #[cfg(windows)]
-    mf_h265_failed: bool,
+    mf_h265_errors: u8,
+    #[cfg(windows)]
+    mf_h265_disable_hw: bool,
     spsp_cache: Vec<u8>,
     hevc_config_cache: Vec<u8>,
     spsp_dirty_for_openh264: bool,
@@ -208,16 +213,21 @@ impl VideoDecoder {
     pub fn new() -> Self {
         Self {
             pool: FramePool::new(),
+            mjpeg_scratch: Vec::new(),
             openh264: None,
             openh264_init_tried: false,
             #[cfg(windows)]
             mf_h264: None,
             #[cfg(windows)]
-            mf_h264_failed: false,
+            mf_h264_errors: 0,
+            #[cfg(windows)]
+            mf_h264_disable_hw: false,
             #[cfg(windows)]
             mf_h265: None,
             #[cfg(windows)]
-            mf_h265_failed: false,
+            mf_h265_errors: 0,
+            #[cfg(windows)]
+            mf_h265_disable_hw: false,
             spsp_cache: Vec::new(),
             hevc_config_cache: Vec::new(),
             spsp_dirty_for_openh264: false,
@@ -235,6 +245,81 @@ impl VideoDecoder {
 
     pub fn clear_frame_pool(&self) {
         self.pool.clear();
+    }
+
+    fn decode_mjpeg_into(&mut self, payload: &[u8], dst: &mut [u8]) -> Option<(u32, u32)> {
+        use image::{ColorType, ImageDecoder};
+        let dec = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(payload)).ok()?;
+        let (w, h) = dec.dimensions();
+        let color = dec.color_type();
+        let out_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if out_bytes == 0 || dst.len() < out_bytes {
+            return None;
+        }
+        let needed_src = dec.total_bytes() as usize;
+        if self.mjpeg_scratch.len() != needed_src {
+            self.mjpeg_scratch.resize(needed_src, 0);
+        }
+        dec.read_image(&mut self.mjpeg_scratch).ok()?;
+        match color {
+            ColorType::Rgb8 => {
+                for (s, d) in self.mjpeg_scratch.chunks_exact(3).zip(dst[..out_bytes].chunks_exact_mut(4)) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = 255;
+                }
+            }
+            ColorType::Rgba8 => {
+                dst[..out_bytes].copy_from_slice(&self.mjpeg_scratch[..out_bytes]);
+            }
+            ColorType::L8 => {
+                for (&g, d) in self.mjpeg_scratch.iter().zip(dst[..out_bytes].chunks_exact_mut(4)) {
+                    d[0] = g;
+                    d[1] = g;
+                    d[2] = g;
+                    d[3] = 255;
+                }
+            }
+            _ => {
+                let img = image::load_from_memory_with_format(payload, image::ImageFormat::Jpeg)
+                    .ok()?
+                    .to_rgba8();
+                let raw = img.into_raw();
+                if raw.len() > dst.len() {
+                    return None;
+                }
+                dst[..raw.len()].copy_from_slice(&raw);
+            }
+        }
+        Some((w, h))
+    }
+
+    #[cfg(windows)]
+    fn ensure_mf_slot<'a>(
+        slot: &'a mut Option<mf_decoder::MfVideoDecoder>,
+        errors: &mut u8,
+        disable_hw: bool,
+        hevc: bool,
+        active_backend: &mut &'static str,
+    ) -> Option<&'a mut mf_decoder::MfVideoDecoder> {
+        if slot.is_none() && *errors < 3 {
+            match mf_decoder::MfVideoDecoder::new_with_mode(hevc, !disable_hw) {
+                Ok(dec) => {
+                    *active_backend = match (hevc, dec.is_hw()) {
+                        (false, true) => "MF Low-Latency HW (H.264)",
+                        (false, false) => "MF Low-Latency SW (H.264)",
+                        (true, true) => "MF Low-Latency HW (HEVC)",
+                        (true, false) => "MF Low-Latency SW (HEVC)",
+                    };
+                    *slot = Some(dec);
+                }
+                Err(_) => {
+                    *errors = 3;
+                }
+            }
+        }
+        slot.as_mut()
     }
 
     /// Decodes a single compressed frame.
@@ -268,12 +353,19 @@ impl VideoDecoder {
                 if !produce_rgba {
                     return None;
                 }
-                let img = image::load_from_memory_with_format(payload, image::ImageFormat::Jpeg)
-                    .ok()?
-                    .to_rgba8();
-                let (w, h) = img.dimensions();
+                let dec = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(payload)).ok()?;
+                let (w, h) = image::ImageDecoder::dimensions(&dec);
+                let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+                let mut buf = self.pool.acquire(byte_len);
+                let (dw, dh) = self.decode_mjpeg_into(payload, &mut buf)?;
                 self.active_backend = "MJPEG";
-                Some(DecodedFrame::new_unpooled(w, h, img.into_raw(), "MJPEG"))
+                Some(DecodedFrame::new_pooled(
+                    dw,
+                    dh,
+                    buf,
+                    "MJPEG",
+                    self.pool.clone(),
+                ))
             }
             WireVideoCodec::H264 => {
                 if is_config {
@@ -284,40 +376,43 @@ impl VideoDecoder {
                     self.spsp_dirty_for_openh264 = true;
                     if config_changed {
                         #[cfg(windows)]
-                        if let Some(ref mut mf) = self.mf_h264 {
-                            mf.flush();
+                        {
+                            self.mf_h264_errors = 0;
+                            if let Some(ref mut mf) = self.mf_h264 {
+                                mf.flush();
+                            }
                         }
                         self.openh264 = None;
                         self.openh264_init_tried = false;
                     }
                 }
 
-                // 1. Lazily initialize & use Windows Media Foundation Low-Latency Decoder.
+                // 1. Lazily initialize & use Windows Media Foundation Low-Latency Decoder (DXVA HW first).
                 //    CRITICAL: When MF is healthy and returns NeedMoreInput (e.g. SPS/PPS config),
                 //    we NEVER fall through to OpenH264 (eliminates double-decoding CPU burn!).
                 #[cfg(windows)]
                 {
-                    if self.mf_h264.is_none() && !self.mf_h264_failed {
-                        match mf_decoder::MfVideoDecoder::new(false) {
-                            Ok(dec) => {
-                                self.mf_h264 = Some(dec);
-                                self.active_backend = "MF Low-Latency (H.264)";
-                            }
-                            Err(_) => {
-                                self.mf_h264_failed = true;
-                            }
-                        }
-                    }
-
-                    if let Some(ref mut mf) = self.mf_h264 {
+                    if let Some(mf) = Self::ensure_mf_slot(
+                        &mut self.mf_h264,
+                        &mut self.mf_h264_errors,
+                        self.mf_h264_disable_hw,
+                        false,
+                        &mut self.active_backend,
+                    ) {
+                        let hw = mf.is_hw();
+                        let bname = if hw {
+                            "MF Low-Latency HW (H.264)"
+                        } else {
+                            "MF Low-Latency SW (H.264)"
+                        };
                         match mf.decode(payload, produce_rgba, &self.pool) {
                             mf_decoder::MfDecodeOutcome::Frame(w, h, rgba) => {
-                                self.active_backend = "MF Low-Latency (H.264)";
+                                self.active_backend = bname;
                                 return Some(DecodedFrame::new_pooled(
                                     w,
                                     h,
                                     rgba,
-                                    "MF Low-Latency (H.264)",
+                                    bname,
                                     self.pool.clone(),
                                 ));
                             }
@@ -326,11 +421,52 @@ impl VideoDecoder {
                                 return None;
                             }
                             mf_decoder::MfDecodeOutcome::FatalError => {
+                                self.mf_h264_errors = self.mf_h264_errors.saturating_add(1);
+                                if hw {
+                                    self.mf_h264_disable_hw = true;
+                                }
                                 tracing::warn!(
-                                    "MediaFoundation H.264 MFT failed; falling back to OpenH264"
+                                    attempt = self.mf_h264_errors,
+                                    was_hw = hw,
+                                    "MediaFoundation H.264 MFT failed"
                                 );
                                 self.mf_h264 = None;
-                                self.mf_h264_failed = true;
+                                if let Some(mf_retry) = Self::ensure_mf_slot(
+                                    &mut self.mf_h264,
+                                    &mut self.mf_h264_errors,
+                                    self.mf_h264_disable_hw,
+                                    false,
+                                    &mut self.active_backend,
+                                ) {
+                                    let bname2 = if mf_retry.is_hw() {
+                                        "MF Low-Latency HW (H.264)"
+                                    } else {
+                                        "MF Low-Latency SW (H.264)"
+                                    };
+                                    if !is_config && !self.spsp_cache.is_empty() {
+                                        let _ = mf_retry.decode(&self.spsp_cache, false, &self.pool);
+                                    }
+                                    match mf_retry.decode(payload, produce_rgba, &self.pool) {
+                                        mf_decoder::MfDecodeOutcome::Frame(w, h, rgba) => {
+                                            self.active_backend = bname2;
+                                            return Some(DecodedFrame::new_pooled(
+                                                w,
+                                                h,
+                                                rgba,
+                                                bname2,
+                                                self.pool.clone(),
+                                            ));
+                                        }
+                                        mf_decoder::MfDecodeOutcome::NeedMoreInput
+                                        | mf_decoder::MfDecodeOutcome::SkippedRgba => {
+                                            return None;
+                                        }
+                                        mf_decoder::MfDecodeOutcome::FatalError => {
+                                            self.mf_h264 = None;
+                                            self.mf_h264_errors = self.mf_h264_errors.saturating_add(1);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -374,36 +510,48 @@ impl VideoDecoder {
                     self.hevc_config_cache.extend_from_slice(payload);
                     if config_changed {
                         #[cfg(windows)]
-                        if let Some(ref mut mf) = self.mf_h265 {
-                            mf.flush();
+                        {
+                            self.mf_h265_errors = 0;
+                            if let Some(ref mut mf) = self.mf_h265 {
+                                mf.flush();
+                            }
                         }
                     }
                 }
                 #[cfg(windows)]
                 {
-                    if self.mf_h265.is_none() && !self.mf_h265_failed {
-                        match mf_decoder::MfVideoDecoder::new(true) {
-                            Ok(dec) => {
-                                self.mf_h265 = Some(dec);
-                                self.active_backend = "MF Low-Latency (HEVC)";
+                    if let Some(mf) = Self::ensure_mf_slot(
+                        &mut self.mf_h265,
+                        &mut self.mf_h265_errors,
+                        self.mf_h265_disable_hw,
+                        true,
+                        &mut self.active_backend,
+                    ) {
+                        let hw = mf.is_hw();
+                        let bname = if hw {
+                            "MF Low-Latency HW (HEVC)"
+                        } else {
+                            "MF Low-Latency SW (HEVC)"
+                        };
+                        match mf.decode(payload, produce_rgba, &self.pool) {
+                            mf_decoder::MfDecodeOutcome::Frame(w, h, rgba) => {
+                                self.active_backend = bname;
+                                return Some(DecodedFrame::new_pooled(
+                                    w,
+                                    h,
+                                    rgba,
+                                    bname,
+                                    self.pool.clone(),
+                                ));
                             }
-                            Err(_) => {
-                                self.mf_h265_failed = true;
+                            mf_decoder::MfDecodeOutcome::FatalError => {
+                                self.mf_h265_errors = self.mf_h265_errors.saturating_add(1);
+                                if hw {
+                                    self.mf_h265_disable_hw = true;
+                                }
+                                self.mf_h265 = None;
                             }
-                        }
-                    }
-                    if let Some(ref mut mf) = self.mf_h265 {
-                        if let mf_decoder::MfDecodeOutcome::Frame(w, h, rgba) =
-                            mf.decode(payload, produce_rgba, &self.pool)
-                        {
-                            self.active_backend = "MF Low-Latency (HEVC)";
-                            return Some(DecodedFrame::new_pooled(
-                                w,
-                                h,
-                                rgba,
-                                "MF Low-Latency (HEVC)",
-                                self.pool.clone(),
-                            ));
+                            _ => {}
                         }
                     }
                 }
@@ -441,16 +589,8 @@ impl VideoDecoder {
                 if !produce_rgba {
                     return None;
                 }
-                let img = image::load_from_memory_with_format(payload, image::ImageFormat::Jpeg)
-                    .ok()?
-                    .to_rgba8();
-                let (w, h) = img.dimensions();
-                let raw = img.into_raw();
-                if raw.len() > dst.len() {
-                    return None;
-                }
+                let (w, h) = self.decode_mjpeg_into(payload, dst)?;
                 self.active_backend = "MJPEG";
-                dst[..raw.len()].copy_from_slice(&raw);
                 Some((w, h, "MJPEG"))
             }
             WireVideoCodec::H264 => {
@@ -462,8 +602,11 @@ impl VideoDecoder {
                     self.spsp_dirty_for_openh264 = true;
                     if config_changed {
                         #[cfg(windows)]
-                        if let Some(ref mut mf) = self.mf_h264 {
-                            mf.flush();
+                        {
+                            self.mf_h264_errors = 0;
+                            if let Some(ref mut mf) = self.mf_h264 {
+                                mf.flush();
+                            }
                         }
                         self.openh264 = None;
                         self.openh264_init_tried = false;
@@ -472,34 +615,69 @@ impl VideoDecoder {
 
                 #[cfg(windows)]
                 {
-                    if self.mf_h264.is_none() && !self.mf_h264_failed {
-                        match mf_decoder::MfVideoDecoder::new(false) {
-                            Ok(dec) => {
-                                self.mf_h264 = Some(dec);
-                                self.active_backend = "MF Low-Latency (H.264)";
-                            }
-                            Err(_) => {
-                                self.mf_h264_failed = true;
-                            }
-                        }
-                    }
-
-                    if let Some(ref mut mf) = self.mf_h264 {
+                    if let Some(mf) = Self::ensure_mf_slot(
+                        &mut self.mf_h264,
+                        &mut self.mf_h264_errors,
+                        self.mf_h264_disable_hw,
+                        false,
+                        &mut self.active_backend,
+                    ) {
+                        let hw = mf.is_hw();
+                        let bname = if hw {
+                            "MF Low-Latency HW (H.264)"
+                        } else {
+                            "MF Low-Latency SW (H.264)"
+                        };
                         match mf.decode_into(payload, produce_rgba, dst) {
                             mf_decoder::MfDirectOutcome::Written(w, h) => {
-                                self.active_backend = "MF Low-Latency (H.264)";
-                                return Some((w, h, "MF Low-Latency (H.264)"));
+                                self.active_backend = bname;
+                                return Some((w, h, bname));
                             }
                             mf_decoder::MfDirectOutcome::NeedMoreInput
                             | mf_decoder::MfDirectOutcome::SkippedRgba => {
                                 return None;
                             }
                             mf_decoder::MfDirectOutcome::FatalError => {
+                                self.mf_h264_errors = self.mf_h264_errors.saturating_add(1);
+                                if hw {
+                                    self.mf_h264_disable_hw = true;
+                                }
                                 tracing::warn!(
-                                    "MediaFoundation H.264 MFT failed; falling back to OpenH264"
+                                    attempt = self.mf_h264_errors,
+                                    was_hw = hw,
+                                    "MediaFoundation H.264 MFT failed on direct path"
                                 );
                                 self.mf_h264 = None;
-                                self.mf_h264_failed = true;
+                                if let Some(mf_retry) = Self::ensure_mf_slot(
+                                    &mut self.mf_h264,
+                                    &mut self.mf_h264_errors,
+                                    self.mf_h264_disable_hw,
+                                    false,
+                                    &mut self.active_backend,
+                                ) {
+                                    let bname2 = if mf_retry.is_hw() {
+                                        "MF Low-Latency HW (H.264)"
+                                    } else {
+                                        "MF Low-Latency SW (H.264)"
+                                    };
+                                    if !is_config && !self.spsp_cache.is_empty() {
+                                        let _ = mf_retry.decode_into(&self.spsp_cache, false, dst);
+                                    }
+                                    match mf_retry.decode_into(payload, produce_rgba, dst) {
+                                        mf_decoder::MfDirectOutcome::Written(w, h) => {
+                                            self.active_backend = bname2;
+                                            return Some((w, h, bname2));
+                                        }
+                                        mf_decoder::MfDirectOutcome::NeedMoreInput
+                                        | mf_decoder::MfDirectOutcome::SkippedRgba => {
+                                            return None;
+                                        }
+                                        mf_decoder::MfDirectOutcome::FatalError => {
+                                            self.mf_h264 = None;
+                                            self.mf_h264_errors = self.mf_h264_errors.saturating_add(1);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -539,33 +717,40 @@ impl VideoDecoder {
                     self.hevc_config_cache.extend_from_slice(payload);
                     if config_changed {
                         #[cfg(windows)]
-                        if let Some(ref mut mf) = self.mf_h265 {
-                            mf.flush();
+                        {
+                            self.mf_h265_errors = 0;
+                            if let Some(ref mut mf) = self.mf_h265 {
+                                mf.flush();
+                            }
                         }
                     }
                 }
                 #[cfg(windows)]
                 {
-                    if self.mf_h265.is_none() && !self.mf_h265_failed {
-                        match mf_decoder::MfVideoDecoder::new(true) {
-                            Ok(dec) => {
-                                self.mf_h265 = Some(dec);
-                                self.active_backend = "MF Low-Latency (HEVC)";
-                            }
-                            Err(_) => {
-                                self.mf_h265_failed = true;
-                            }
-                        }
-                    }
-                    if let Some(ref mut mf) = self.mf_h265 {
+                    if let Some(mf) = Self::ensure_mf_slot(
+                        &mut self.mf_h265,
+                        &mut self.mf_h265_errors,
+                        self.mf_h265_disable_hw,
+                        true,
+                        &mut self.active_backend,
+                    ) {
+                        let hw = mf.is_hw();
+                        let bname = if hw {
+                            "MF Low-Latency HW (HEVC)"
+                        } else {
+                            "MF Low-Latency SW (HEVC)"
+                        };
                         match mf.decode_into(payload, produce_rgba, dst) {
                             mf_decoder::MfDirectOutcome::Written(w, h) => {
-                                self.active_backend = "MF Low-Latency (HEVC)";
-                                return Some((w, h, "MF Low-Latency (HEVC)"));
+                                self.active_backend = bname;
+                                return Some((w, h, bname));
                             }
                             mf_decoder::MfDirectOutcome::FatalError => {
+                                self.mf_h265_errors = self.mf_h265_errors.saturating_add(1);
+                                if hw {
+                                    self.mf_h265_disable_hw = true;
+                                }
                                 self.mf_h265 = None;
-                                self.mf_h265_failed = true;
                             }
                             _ => {}
                         }
@@ -573,6 +758,196 @@ impl VideoDecoder {
                 }
                 None
             }
+        }
+    }
+
+    /// Direct NV12 SHM decode path: writes tight NV12 (`stride = w`, `h` Y + `h/2` UV)
+    /// into `dst` without performing a full-frame NV12 -> RGBA8 conversion on the Desktop!
+    pub fn decode_direct_nv12_into(
+        &mut self,
+        codec: WireVideoCodec,
+        payload: &[u8],
+        is_config: bool,
+        produce_nv12: bool,
+        dst: &mut [u8],
+    ) -> Option<(u32, u32, &'static str)> {
+        match codec {
+            WireVideoCodec::H264 => {
+                if is_config {
+                    let config_changed =
+                        !self.spsp_cache.is_empty() && self.spsp_cache.as_slice() != payload;
+                    self.spsp_cache.clear();
+                    self.spsp_cache.extend_from_slice(payload);
+                    self.spsp_dirty_for_openh264 = true;
+                    if config_changed {
+                        #[cfg(windows)]
+                        {
+                            self.mf_h264_errors = 0;
+                            if let Some(ref mut mf) = self.mf_h264 {
+                                mf.flush();
+                            }
+                        }
+                        self.openh264 = None;
+                        self.openh264_init_tried = false;
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    if let Some(mf) = Self::ensure_mf_slot(
+                        &mut self.mf_h264,
+                        &mut self.mf_h264_errors,
+                        self.mf_h264_disable_hw,
+                        false,
+                        &mut self.active_backend,
+                    ) {
+                        let hw = mf.is_hw();
+                        let bname = if hw {
+                            "MF Low-Latency HW (H.264)"
+                        } else {
+                            "MF Low-Latency SW (H.264)"
+                        };
+                        match mf.decode_nv12_into(payload, produce_nv12, dst) {
+                            mf_decoder::MfDirectOutcome::Written(w, h) => {
+                                self.active_backend = bname;
+                                return Some((w, h, bname));
+                            }
+                            mf_decoder::MfDirectOutcome::NeedMoreInput
+                            | mf_decoder::MfDirectOutcome::SkippedRgba => {
+                                return None;
+                            }
+                            mf_decoder::MfDirectOutcome::FatalError => {
+                                self.mf_h264_errors = self.mf_h264_errors.saturating_add(1);
+                                if hw {
+                                    self.mf_h264_disable_hw = true;
+                                }
+                                self.mf_h264 = None;
+                                if let Some(mf_retry) = Self::ensure_mf_slot(
+                                    &mut self.mf_h264,
+                                    &mut self.mf_h264_errors,
+                                    self.mf_h264_disable_hw,
+                                    false,
+                                    &mut self.active_backend,
+                                ) {
+                                    let bname2 = if mf_retry.is_hw() {
+                                        "MF Low-Latency HW (H.264)"
+                                    } else {
+                                        "MF Low-Latency SW (H.264)"
+                                    };
+                                    if !is_config && !self.spsp_cache.is_empty() {
+                                        let _ = mf_retry.decode_nv12_into(&self.spsp_cache, false, dst);
+                                    }
+                                    match mf_retry.decode_nv12_into(payload, produce_nv12, dst) {
+                                        mf_decoder::MfDirectOutcome::Written(w, h) => {
+                                            self.active_backend = bname2;
+                                            return Some((w, h, bname2));
+                                        }
+                                        mf_decoder::MfDirectOutcome::NeedMoreInput
+                                        | mf_decoder::MfDirectOutcome::SkippedRgba => {
+                                            return None;
+                                        }
+                                        mf_decoder::MfDirectOutcome::FatalError => {
+                                            self.mf_h264 = None;
+                                            self.mf_h264_errors = self.mf_h264_errors.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if self.openh264.is_none() && !self.openh264_init_tried {
+                    self.openh264_init_tried = true;
+                    self.openh264 = openh264::decoder::Decoder::new().ok();
+                    self.spsp_dirty_for_openh264 = !self.spsp_cache.is_empty();
+                }
+                if let Some(ref mut dec) = self.openh264 {
+                    if !is_config && self.spsp_dirty_for_openh264 && !self.spsp_cache.is_empty() {
+                        let _ = dec.decode(&self.spsp_cache);
+                        self.spsp_dirty_for_openh264 = false;
+                    }
+                    if let Ok(Some(yuv)) = dec.decode(payload) {
+                        if !produce_nv12 {
+                            return None;
+                        }
+                        use openh264::formats::YUVSource;
+                        let (w, h) = yuv.dimensions();
+                        let need = w * h * 3 / 2;
+                        if need > dst.len() {
+                            return None;
+                        }
+                        let (ys, us, vs) = yuv.strides();
+                        let yp = yuv.y();
+                        let up = yuv.u();
+                        let vp = yuv.v();
+                        for r in 0..h {
+                            dst[r * w..(r + 1) * w].copy_from_slice(&yp[r * ys..r * ys + w]);
+                        }
+                        let uv_base = w * h;
+                        for r in 0..(h / 2) {
+                            let drow = &mut dst[uv_base + r * w..uv_base + (r + 1) * w];
+                            let urow = &up[r * us..r * us + (w / 2)];
+                            let vrow = &vp[r * vs..r * vs + (w / 2)];
+                            for c in 0..(w / 2) {
+                                drow[c * 2] = urow[c];
+                                drow[c * 2 + 1] = vrow[c];
+                            }
+                        }
+                        self.active_backend = "OpenH264 SW (H.264)";
+                        return Some((w as u32, h as u32, "OpenH264 SW (H.264)"));
+                    }
+                }
+                None
+            }
+            WireVideoCodec::H265 => {
+                if is_config {
+                    let config_changed = !self.hevc_config_cache.is_empty()
+                        && self.hevc_config_cache.as_slice() != payload;
+                    self.hevc_config_cache.clear();
+                    self.hevc_config_cache.extend_from_slice(payload);
+                    if config_changed {
+                        #[cfg(windows)]
+                        {
+                            self.mf_h265_errors = 0;
+                            if let Some(ref mut mf) = self.mf_h265 {
+                                mf.flush();
+                            }
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    if let Some(mf) = Self::ensure_mf_slot(
+                        &mut self.mf_h265,
+                        &mut self.mf_h265_errors,
+                        self.mf_h265_disable_hw,
+                        true,
+                        &mut self.active_backend,
+                    ) {
+                        let hw = mf.is_hw();
+                        let bname = if hw {
+                            "MF Low-Latency HW (HEVC)"
+                        } else {
+                            "MF Low-Latency SW (HEVC)"
+                        };
+                        match mf.decode_nv12_into(payload, produce_nv12, dst) {
+                            mf_decoder::MfDirectOutcome::Written(w, h) => {
+                                self.active_backend = bname;
+                                return Some((w, h, bname));
+                            }
+                            mf_decoder::MfDirectOutcome::FatalError => {
+                                self.mf_h265_errors = self.mf_h265_errors.saturating_add(1);
+                                if hw {
+                                    self.mf_h265_disable_hw = true;
+                                }
+                                self.mf_h265 = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
         }
     }
 }
@@ -792,30 +1167,8 @@ fn nv12_to_rgba_into(
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         let total_pairs = h / 2;
-        if w * h >= 2560 * 1440 && total_pairs >= 4 {
-            let mid_pair = total_pairs / 2;
-            let mid_dst_byte = (mid_pair * 2) * w * 4;
-            let (dst_top, dst_bot) = dst.split_at_mut(mid_dst_byte);
-            std::thread::scope(|s| {
-                s.spawn(|| unsafe {
-                    nv12_to_rgba_avx2_range(
-                        nv12,
-                        w,
-                        uv_offset,
-                        stride,
-                        mid_pair,
-                        total_pairs,
-                        dst_bot,
-                    );
-                });
-                unsafe {
-                    nv12_to_rgba_avx2_range(nv12, w, uv_offset, stride, 0, mid_pair, dst_top);
-                }
-            });
-        } else {
-            unsafe {
-                nv12_to_rgba_avx2_range(nv12, w, uv_offset, stride, 0, total_pairs, dst);
-            }
+        unsafe {
+            nv12_to_rgba_avx2_range(nv12, w, uv_offset, stride, 0, total_pairs, dst);
         }
         return;
     }
@@ -1089,21 +1442,31 @@ pub(crate) fn infer_nv12_plane_height(
 mod mf_decoder {
     use super::{FramePool, infer_nv12_plane_height, nv12_to_rgba_into};
     use std::sync::Once;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::Win32::Media::MediaFoundation::{
-        CODECAPI_AVDecNumWorkerThreads, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFMediaBuffer,
-        IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION,
-        MFCreateMediaType, MFCreateMemoryBuffer,
-        MFCreateSample, MFMediaType_Video, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-        MFT_DECODER_EXPOSE_OUTPUT_TYPES_IN_NATIVE_ORDER, MFT_ENUM_FLAG_ALL,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+        CODECAPI_AVDecNumWorkerThreads, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIBuffer,
+        IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
+        MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
+        MF_SA_D3D11_AWARE, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFStartup,
+        MFT_CATEGORY_VIDEO_DECODER, MFT_DECODER_EXPOSE_OUTPUT_TYPES_IN_NATIVE_ORDER,
+        MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
         MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
-        MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-        MFVideoInterlace_Progressive,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
+        MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree,
@@ -1119,6 +1482,167 @@ mod mf_decoder {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let _ = MFStartup(MF_VERSION, 0);
         });
+    }
+
+    struct D3D11HwContext {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        manager: IMFDXGIDeviceManager,
+        _reset_token: u32,
+        staging: Option<ID3D11Texture2D>,
+        staging_w: u32,
+        staging_h: u32,
+        staging_fmt: DXGI_FORMAT,
+    }
+
+    impl D3D11HwContext {
+        fn new() -> Option<Self> {
+            unsafe {
+                let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+                let mut device = None;
+                let mut context = None;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .ok()?;
+                let device = device?;
+                let context = context?;
+                if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+                let mut reset_token = 0u32;
+                let mut manager = None;
+                MFCreateDXGIDeviceManager(&mut reset_token, &mut manager).ok()?;
+                let manager = manager?;
+                manager.ResetDevice(&device, reset_token).ok()?;
+                Some(Self {
+                    device,
+                    context,
+                    manager,
+                    _reset_token: reset_token,
+                    staging: None,
+                    staging_w: 0,
+                    staging_h: 0,
+                    staging_fmt: DXGI_FORMAT(0),
+                })
+            }
+        }
+
+        fn ensure_staging(&mut self, gpu_desc: &D3D11_TEXTURE2D_DESC) -> Option<ID3D11Texture2D> {
+            let need_new = self.staging.is_none()
+                || self.staging_w != gpu_desc.Width
+                || self.staging_h != gpu_desc.Height
+                || self.staging_fmt != gpu_desc.Format;
+            if need_new {
+                let mut st_desc = *gpu_desc;
+                st_desc.MipLevels = 1;
+                st_desc.ArraySize = 1;
+                st_desc.Usage = D3D11_USAGE_STAGING;
+                st_desc.BindFlags = 0;
+                st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                st_desc.MiscFlags = 0;
+                let mut tex = None;
+                unsafe {
+                    self.device
+                        .CreateTexture2D(&st_desc, None, Some(&mut tex))
+                        .ok()?;
+                }
+                self.staging = tex;
+                self.staging_w = gpu_desc.Width;
+                self.staging_h = gpu_desc.Height;
+                self.staging_fmt = gpu_desc.Format;
+            }
+            self.staging.clone()
+        }
+
+        fn readback_dxgi_nv12<F>(&mut self, dxgi_buf: &IMFDXGIBuffer, mut cb: F) -> bool
+        where
+            F: FnMut(&[u8], usize, u32),
+        {
+            unsafe {
+                let mut raw_ptr = std::ptr::null_mut();
+                if dxgi_buf
+                    .GetResource(&ID3D11Texture2D::IID, &mut raw_ptr)
+                    .is_err()
+                    || raw_ptr.is_null()
+                {
+                    return false;
+                }
+                let gpu_tex = ID3D11Texture2D::from_raw(raw_ptr);
+                let Ok(subresource) = dxgi_buf.GetSubresourceIndex() else {
+                    return false;
+                };
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                gpu_tex.GetDesc(&mut desc);
+                let Some(staging) = self.ensure_staging(&desc) else {
+                    return false;
+                };
+                self.context.CopySubresourceRegion(
+                    &staging,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &gpu_tex,
+                    subresource,
+                    None,
+                );
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if self
+                    .context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .is_err()
+                    || mapped.pData.is_null()
+                {
+                    return false;
+                }
+                let row_pitch = mapped.RowPitch as usize;
+                let plane_h = desc.Height;
+                let total_bytes = row_pitch
+                    .saturating_mul((plane_h as usize).saturating_add((plane_h as usize) / 2));
+                if total_bytes > 0 {
+                    let slice = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
+                    cb(slice, row_pitch, plane_h);
+                }
+                self.context.Unmap(&staging, 0);
+                total_bytes > 0
+            }
+        }
+    }
+
+    fn copy_nv12_tight(src: &[u8], w: u32, h: u32, plane_h: u32, stride: usize, dst: &mut [u8]) -> bool {
+        let sw = w as usize;
+        let sh = h as usize;
+        let ph = (plane_h as usize).max(sh);
+        let uv_off = stride.saturating_mul(ph);
+        let need_dst = sw.saturating_mul(sh).saturating_mul(3) / 2;
+        if sw == 0 || sh == 0 || stride < sw || dst.len() < need_dst {
+            return false;
+        }
+        if src.len() < uv_off.saturating_add(stride.saturating_mul(sh / 2)) {
+            return false;
+        }
+        if stride == sw && ph == sh {
+            dst[..need_dst].copy_from_slice(&src[..need_dst]);
+            return true;
+        }
+        for r in 0..sh {
+            dst[r * sw..(r + 1) * sw].copy_from_slice(&src[r * stride..r * stride + sw]);
+        }
+        let dst_uv_base = sw * sh;
+        for r in 0..(sh / 2) {
+            dst[dst_uv_base + r * sw..dst_uv_base + (r + 1) * sw]
+                .copy_from_slice(&src[uv_off + r * stride..uv_off + r * stride + sw]);
+        }
+        true
     }
 
     fn has_mft_for(
@@ -1161,13 +1685,29 @@ mod mf_decoder {
             guidMajorType: MFMediaType_Video,
             guidSubtype: subtype,
         };
-        let has_hw = has_mft_for(
+        let mut has_hw = has_mft_for(
             &input_info,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
         ) || has_mft_for(
             &input_info,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
         );
+        if !has_hw {
+            if let Ok(mft) = MfVideoDecoder::activate_decoder(
+                &input_info,
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            ) {
+                let aware = unsafe {
+                    mft.GetAttributes()
+                        .ok()
+                        .and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).ok())
+                        .unwrap_or(0)
+                };
+                if aware != 0 && D3D11HwContext::new().is_some() {
+                    has_hw = true;
+                }
+            }
+        }
         let has_any = has_hw
             || has_mft_for(
                 &input_info,
@@ -1193,6 +1733,8 @@ mod mf_decoder {
 
     pub struct MfVideoDecoder {
         transform: IMFTransform,
+        d3d11: Option<D3D11HwContext>,
+        is_hw: bool,
         width: u32,
         height: u32,
         coded_height: u32,
@@ -1213,7 +1755,12 @@ mod mf_decoder {
     unsafe impl Send for MfVideoDecoder {}
 
     impl MfVideoDecoder {
+        #[allow(dead_code)]
         pub fn new(hevc: bool) -> windows_core::Result<Self> {
+            Self::new_with_mode(hevc, true)
+        }
+
+        pub fn new_with_mode(hevc: bool, allow_d3d11: bool) -> windows_core::Result<Self> {
             ensure_mf_started();
             let subtype = if hevc {
                 MFVideoFormat_HEVC
@@ -1233,23 +1780,45 @@ mod mf_decoder {
                 Self::activate_decoder(&input_info, MFT_ENUM_FLAG_ALL | MFT_ENUM_FLAG_SORTANDFILTER)
             })?;
 
-            // CRITICAL: Enable zero-reorder-delay Low Latency mode while allowing multi-threaded
-            // slice/wavefront decoding (4-6 threads) so 4K 60fps H.264/HEVC decodes in <6ms/frame!
+            // Enable zero-reorder-delay Low Latency mode, and attach D3D11 DXVA GPU hardware
+            // decoder when MFT supports MF_SA_D3D11_AWARE (cuts CPU decode by ~80%!).
             let worker_threads = std::thread::available_parallelism()
-                .map(|n| (n.get() as u32).clamp(2, 6))
-                .unwrap_or(4);
+                .map(|n| ((n.get() / 2) as u32).clamp(2, 4))
+                .unwrap_or(2);
+            let mut d3d11_aware = false;
             unsafe {
                 if let Ok(attrs) = transform.GetAttributes() {
                     let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
                     let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
                     let _ = attrs.SetUINT32(&MFT_DECODER_EXPOSE_OUTPUT_TYPES_IN_NATIVE_ORDER, 1);
                     let _ = attrs.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, worker_threads);
+                    d3d11_aware = attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0;
                 }
                 if let Ok(codec_api) = transform.cast::<ICodecAPI>() {
                     let v_true = VARIANT::from(true);
                     let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
                     let v_threads = VARIANT::from(worker_threads);
                     let _ = codec_api.SetValue(&CODECAPI_AVDecNumWorkerThreads, &v_threads);
+                }
+            }
+
+            let mut d3d11 = None;
+            let mut is_hw = false;
+            if allow_d3d11 && d3d11_aware {
+                if let Some(hw) = D3D11HwContext::new() {
+                    let ok = unsafe {
+                        transform
+                            .ProcessMessage(
+                                MFT_MESSAGE_SET_D3D_MANAGER,
+                                Interface::as_raw(&hw.manager) as usize,
+                            )
+                            .is_ok()
+                    };
+                    if ok {
+                        d3d11 = Some(hw);
+                        is_hw = true;
+                        tracing::info!(hevc, "Activated D3D11 DXVA hardware video decoding");
+                    }
                 }
             }
 
@@ -1264,6 +1833,8 @@ mod mf_decoder {
 
             let mut dec = Self {
                 transform,
+                d3d11,
+                is_hw,
                 width: 1920,
                 height: 1080,
                 coded_height: 1088,
@@ -1280,6 +1851,10 @@ mod mf_decoder {
             };
             let _ = dec.configure_nv12_output();
             Ok(dec)
+        }
+
+        pub fn is_hw(&self) -> bool {
+            self.is_hw
         }
 
         pub fn flush(&mut self) {
@@ -1418,6 +1993,154 @@ mod mf_decoder {
             ))
         }
 
+        fn submit_input(&mut self, annex_b: &[u8]) -> Result<(), ()> {
+            unsafe {
+                if !self.started {
+                    let _ = self
+                        .transform
+                        .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                    let _ = self
+                        .transform
+                        .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                    self.started = true;
+                }
+
+                let Ok((sample, buf)) = self.ensure_in_sample(annex_b.len() as u32) else {
+                    return Err(());
+                };
+                let mut dst_ptr = std::ptr::null_mut();
+                if buf.Lock(&mut dst_ptr, None, None).is_err() {
+                    return Err(());
+                }
+                std::ptr::copy_nonoverlapping(annex_b.as_ptr(), dst_ptr, annex_b.len());
+                let _ = buf.Unlock();
+                if buf.SetCurrentLength(annex_b.len() as u32).is_err() {
+                    return Err(());
+                }
+
+                if let Err(e) = self.transform.ProcessInput(0, &sample, 0) {
+                    tracing::debug!("MF ProcessInput err: {:?}", e);
+                    if e.code() == MF_E_NOTACCEPTING {
+                        self.discard_pending_outputs();
+                        if self.transform.ProcessInput(0, &sample, 0).is_err() {
+                            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                            if self.transform.ProcessInput(0, &sample, 0).is_err() {
+                                return Err(());
+                            }
+                        }
+                    } else {
+                        let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                        if self.transform.ProcessInput(0, &sample, 0).is_err() {
+                            return Err(());
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        fn discard_pending_outputs(&mut self) {
+            let _ = unsafe { self.drain_nv12_outputs(false, |_, _, _, _, _| {}) };
+        }
+
+        fn extract_nv12_sample<F>(&mut self, sample: &IMFSample, mut on_nv12: F) -> bool
+        where
+            F: FnMut(&[u8], usize, u32),
+        {
+            if let Some(ref mut d3d11) = self.d3d11 {
+                if let Ok(buf0) = unsafe { sample.GetBufferByIndex(0) } {
+                    if let Ok(dxgi_buf) = buf0.cast::<IMFDXGIBuffer>() {
+                        if d3d11.readback_dxgi_nv12(&dxgi_buf, |slice, row_pitch, plane_h| {
+                            on_nv12(slice, row_pitch, plane_h);
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            if let Ok(mb) = unsafe { sample.ConvertToContiguousBuffer() } {
+                let mut p = std::ptr::null_mut();
+                let mut cur_len = 0u32;
+                if unsafe { mb.Lock(&mut p, None, Some(&mut cur_len)) }.is_ok() {
+                    let slice = unsafe { std::slice::from_raw_parts(p, cur_len as usize) };
+                    let plane_h = infer_nv12_plane_height(
+                        cur_len as usize,
+                        self.stride,
+                        self.height,
+                        self.coded_height,
+                    ) as u32;
+                    on_nv12(slice, self.stride, plane_h);
+                    let _ = unsafe { mb.Unlock() };
+                    return true;
+                }
+            }
+            false
+        }
+
+        unsafe fn drain_nv12_outputs<F>(&mut self, produce_pixels: bool, mut on_nv12: F) -> bool
+        where
+            F: FnMut(&[u8], u32, u32, usize, u32),
+        {
+            let mut produced_any = false;
+            for _ in 0..8 {
+                let sample_for_call = if self.mft_provides_samples {
+                    None
+                } else {
+                    let alloc_len = self
+                        .out_buf_size
+                        .max((self.stride as u32).saturating_mul(self.coded_height).saturating_mul(3) / 2);
+                    let Ok((out_s, out_b)) = (unsafe { self.ensure_out_sample(alloc_len) }) else {
+                        return produced_any;
+                    };
+                    let _ = unsafe { out_b.SetCurrentLength(0) };
+                    Some(out_s)
+                };
+
+                let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(sample_for_call),
+                    dwStatus: 0,
+                    pEvents: std::mem::ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                let res = unsafe { self.transform.ProcessOutput(0, &mut out_data, &mut status) };
+                match res {
+                    Ok(()) => {
+                        produced_any = true;
+                        let returned =
+                            unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
+                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
+                        if produce_pixels {
+                            if let Some(s) = returned {
+                                let w = self.width;
+                                let h = self.height;
+                                self.extract_nv12_sample(&s, |slice, stride, plane_h| {
+                                    on_nv12(slice, w, h, stride, plane_h);
+                                });
+                            }
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
+                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
+                        let _ = self.configure_nv12_output();
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
+                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
+                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
+                        break;
+                    }
+                }
+            }
+            produced_any
+        }
+
         pub fn decode(
             &mut self,
             annex_b: &[u8],
@@ -1427,53 +2150,35 @@ mod mf_decoder {
             if annex_b.is_empty() {
                 return MfDecodeOutcome::NeedMoreInput;
             }
-            unsafe {
-                if !self.started {
-                    let _ = self
-                        .transform
-                        .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                    let _ = self
-                        .transform
-                        .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-                    self.started = true;
-                }
-
-                let Ok((sample, buf)) = self.ensure_in_sample(annex_b.len() as u32) else {
-                    return MfDecodeOutcome::FatalError;
-                };
-                let mut dst_ptr = std::ptr::null_mut();
-                if buf.Lock(&mut dst_ptr, None, None).is_err() {
-                    return MfDecodeOutcome::FatalError;
-                }
-                std::ptr::copy_nonoverlapping(annex_b.as_ptr(), dst_ptr, annex_b.len());
-                let _ = buf.Unlock();
-                if buf.SetCurrentLength(annex_b.len() as u32).is_err() {
-                    return MfDecodeOutcome::FatalError;
-                }
-
-                if let Err(e) = self.transform.ProcessInput(0, &sample, 0) {
-                    tracing::debug!("MF ProcessInput err: {:?}", e);
-                    if e.code() == MF_E_NOTACCEPTING {
-                        let _ = self.drain_outputs(false, pool);
-                        if self.transform.ProcessInput(0, &sample, 0).is_err() {
-                            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                            if self.transform.ProcessInput(0, &sample, 0).is_err() {
-                                return MfDecodeOutcome::FatalError;
-                            }
+            if self.submit_input(annex_b).is_err() {
+                return MfDecodeOutcome::FatalError;
+            }
+            let mut latest: Option<(u32, u32, Vec<u8>)> = None;
+            let produced_any = unsafe {
+                self.drain_nv12_outputs(produce_rgba, |slice, w, h, stride, plane_h| {
+                    let byte_len = (w as usize) * (h as usize) * 4;
+                    let mut rgba = match latest.take() {
+                        Some((_, _, prev)) if prev.len() == byte_len => prev,
+                        Some((_, _, prev)) => {
+                            pool.recycle(prev);
+                            pool.acquire(byte_len)
                         }
-                    } else {
-                        let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                        if self.transform.ProcessInput(0, &sample, 0).is_err() {
-                            return MfDecodeOutcome::FatalError;
-                        }
-                    }
-                }
-
-                self.drain_outputs(produce_rgba, pool)
+                        None => pool.acquire(byte_len),
+                    };
+                    nv12_to_rgba_into(slice, w, h, plane_h, stride, &mut rgba);
+                    latest = Some((w, h, rgba));
+                })
+            };
+            if let Some((w, h, rgba)) = latest {
+                MfDecodeOutcome::Frame(w, h, rgba)
+            } else if produced_any {
+                MfDecodeOutcome::SkippedRgba
+            } else {
+                MfDecodeOutcome::NeedMoreInput
             }
         }
 
-        /// Zero-copy decode directly into caller-provided `dst` buffer (e.g. VCam SHM back-slot).
+        /// Zero-copy decode directly into caller-provided `dst` RGBA buffer (e.g. VCam SHM back-slot).
         pub fn decode_into(
             &mut self,
             annex_b: &[u8],
@@ -1483,139 +2188,19 @@ mod mf_decoder {
             if annex_b.is_empty() {
                 return MfDirectOutcome::NeedMoreInput;
             }
-            unsafe {
-                if !self.started {
-                    let _ = self
-                        .transform
-                        .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                    let _ = self
-                        .transform
-                        .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-                    self.started = true;
-                }
-
-                let Ok((sample, buf)) = self.ensure_in_sample(annex_b.len() as u32) else {
-                    return MfDirectOutcome::FatalError;
-                };
-                let mut dst_ptr = std::ptr::null_mut();
-                if buf.Lock(&mut dst_ptr, None, None).is_err() {
-                    return MfDirectOutcome::FatalError;
-                }
-                std::ptr::copy_nonoverlapping(annex_b.as_ptr(), dst_ptr, annex_b.len());
-                let _ = buf.Unlock();
-                if buf.SetCurrentLength(annex_b.len() as u32).is_err() {
-                    return MfDirectOutcome::FatalError;
-                }
-
-                if let Err(e) = self.transform.ProcessInput(0, &sample, 0) {
-                    tracing::debug!("MF ProcessInput err: {:?}", e);
-                    if e.code() == MF_E_NOTACCEPTING {
-                        let _ = self.drain_outputs_into(false, dst);
-                        if self.transform.ProcessInput(0, &sample, 0).is_err() {
-                            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                            if self.transform.ProcessInput(0, &sample, 0).is_err() {
-                                return MfDirectOutcome::FatalError;
-                            }
-                        }
-                    } else {
-                        let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                        if self.transform.ProcessInput(0, &sample, 0).is_err() {
-                            return MfDirectOutcome::FatalError;
-                        }
-                    }
-                }
-
-                self.drain_outputs_into(produce_rgba, dst)
+            if self.submit_input(annex_b).is_err() {
+                return MfDirectOutcome::FatalError;
             }
-        }
-
-        unsafe fn drain_outputs_into(
-            &mut self,
-            produce_rgba: bool,
-            dst: &mut [u8],
-        ) -> MfDirectOutcome {
             let mut written: Option<(u32, u32)> = None;
-            let mut produced_any = false;
-
-            for _ in 0..8 {
-                let sample_for_call = if self.mft_provides_samples {
-                    None
-                } else {
-                    let alloc_len = self
-                        .out_buf_size
-                        .max((self.stride as u32).saturating_mul(self.coded_height).saturating_mul(3) / 2);
-                    let Ok((out_s, out_b)) = (unsafe { self.ensure_out_sample(alloc_len) }) else {
-                        return MfDirectOutcome::FatalError;
-                    };
-                    let _ = unsafe { out_b.SetCurrentLength(0) };
-                    Some(out_s)
-                };
-
-                let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
-                    dwStreamID: 0,
-                    pSample: std::mem::ManuallyDrop::new(sample_for_call),
-                    dwStatus: 0,
-                    pEvents: std::mem::ManuallyDrop::new(None),
-                }];
-                let mut status = 0u32;
-                let res = unsafe { self.transform.ProcessOutput(0, &mut out_data, &mut status) };
-                match res {
-                    Ok(()) => {
-                        produced_any = true;
-                        let returned =
-                            unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
-                        if produce_rgba {
-                            if let Some(s) = returned {
-                                if let Ok(mb) = unsafe { s.ConvertToContiguousBuffer() } {
-                                    let mut p = std::ptr::null_mut();
-                                    let mut cur_len = 0u32;
-                                    if unsafe { mb.Lock(&mut p, None, Some(&mut cur_len)) }.is_ok() {
-                                        let slice =
-                                            unsafe { std::slice::from_raw_parts(p, cur_len as usize) };
-                                        let byte_len =
-                                            (self.width as usize) * (self.height as usize) * 4;
-                                        if byte_len > 0 && byte_len <= dst.len() {
-                                            let plane_h = infer_nv12_plane_height(
-                                                cur_len as usize,
-                                                self.stride,
-                                                self.height,
-                                                self.coded_height,
-                                            ) as u32;
-                                            nv12_to_rgba_into(
-                                                slice,
-                                                self.width,
-                                                self.height,
-                                                plane_h,
-                                                self.stride,
-                                                &mut dst[..byte_len],
-                                            );
-                                            written = Some((self.width, self.height));
-                                        }
-                                        let _ = unsafe { mb.Unlock() };
-                                    }
-                                }
-                            }
-                        }
+            let produced_any = unsafe {
+                self.drain_nv12_outputs(produce_rgba, |slice, w, h, stride, plane_h| {
+                    let byte_len = (w as usize) * (h as usize) * 4;
+                    if byte_len > 0 && byte_len <= dst.len() {
+                        nv12_to_rgba_into(slice, w, h, plane_h, stride, &mut dst[..byte_len]);
+                        written = Some((w, h));
                     }
-                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
-                        let _ = self.configure_nv12_output();
-                    }
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
-                        break;
-                    }
-                    Err(_) => {
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
-                        break;
-                    }
-                }
-            }
-
+                })
+            };
             if let Some((w, h)) = written {
                 MfDirectOutcome::Written(w, h)
             } else if produced_any {
@@ -1625,101 +2210,33 @@ mod mf_decoder {
             }
         }
 
-        unsafe fn drain_outputs(&mut self, produce_rgba: bool, pool: &FramePool) -> MfDecodeOutcome {
-            let mut latest: Option<(u32, u32, Vec<u8>)> = None;
-            let mut produced_any = false;
-
-            for _ in 0..8 {
-                let sample_for_call = if self.mft_provides_samples {
-                    None
-                } else {
-                    let alloc_len = self
-                        .out_buf_size
-                        .max((self.stride as u32) * self.coded_height * 3 / 2);
-                    let Ok((out_s, out_b)) = (unsafe { self.ensure_out_sample(alloc_len) }) else {
-                        return MfDecodeOutcome::FatalError;
-                    };
-                    let _ = unsafe { out_b.SetCurrentLength(0) };
-                    Some(out_s)
-                };
-
-                let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
-                    dwStreamID: 0,
-                    pSample: std::mem::ManuallyDrop::new(sample_for_call),
-                    dwStatus: 0,
-                    pEvents: std::mem::ManuallyDrop::new(None),
-                }];
-                let mut status = 0u32;
-                let res = unsafe { self.transform.ProcessOutput(0, &mut out_data, &mut status) };
-                match res {
-                    Ok(()) => {
-                        produced_any = true;
-                        let returned =
-                            unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
-                        if produce_rgba {
-                            if let Some(s) = returned {
-                                if let Ok(mb) = unsafe { s.ConvertToContiguousBuffer() } {
-                                    let mut p = std::ptr::null_mut();
-                                    let mut cur_len = 0u32;
-                                    if unsafe { mb.Lock(&mut p, None, Some(&mut cur_len)) }.is_ok() {
-                                        let slice =
-                                            unsafe { std::slice::from_raw_parts(p, cur_len as usize) };
-                                        let byte_len =
-                                            (self.width as usize) * (self.height as usize) * 4;
-                                        let mut rgba = match latest.take() {
-                                            Some((_, _, prev)) if prev.len() == byte_len => prev,
-                                            Some((_, _, prev)) => {
-                                                pool.recycle(prev);
-                                                pool.acquire(byte_len)
-                                            }
-                                            None => pool.acquire(byte_len),
-                                        };
-                                        let plane_h = infer_nv12_plane_height(
-                                            cur_len as usize,
-                                            self.stride,
-                                            self.height,
-                                            self.coded_height,
-                                        ) as u32;
-                                        nv12_to_rgba_into(
-                                            slice,
-                                            self.width,
-                                            self.height,
-                                            plane_h,
-                                            self.stride,
-                                            &mut rgba,
-                                        );
-                                        let _ = unsafe { mb.Unlock() };
-                                        latest = Some((self.width, self.height, rgba));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
-                        let _ = self.configure_nv12_output();
-                    }
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
-                        break;
-                    }
-                    Err(_) => {
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
-                        let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
-                        break;
-                    }
-                }
+        /// Zero-conversion decode directly into caller-provided tight NV12 `dst` buffer (`SHM_FORMAT_NV12`).
+        pub fn decode_nv12_into(
+            &mut self,
+            annex_b: &[u8],
+            produce_nv12: bool,
+            dst: &mut [u8],
+        ) -> MfDirectOutcome {
+            if annex_b.is_empty() {
+                return MfDirectOutcome::NeedMoreInput;
             }
-
-            if let Some((w, h, rgba)) = latest {
-                MfDecodeOutcome::Frame(w, h, rgba)
+            if self.submit_input(annex_b).is_err() {
+                return MfDirectOutcome::FatalError;
+            }
+            let mut written: Option<(u32, u32)> = None;
+            let produced_any = unsafe {
+                self.drain_nv12_outputs(produce_nv12, |slice, w, h, stride, plane_h| {
+                    if copy_nv12_tight(slice, w, h, plane_h, stride, dst) {
+                        written = Some((w, h));
+                    }
+                })
+            };
+            if let Some((w, h)) = written {
+                MfDirectOutcome::Written(w, h)
             } else if produced_any {
-                MfDecodeOutcome::SkippedRgba
+                MfDirectOutcome::SkippedRgba
             } else {
-                MfDecodeOutcome::NeedMoreInput
+                MfDirectOutcome::NeedMoreInput
             }
         }
     }
@@ -1917,5 +2434,42 @@ mod tests {
         nv12_to_rgba_into(&nv12, w, h, plane_h, stride, &mut rgba);
         assert!((rgba[0] as i32 - rgba[1] as i32).abs() <= 2);
         assert!((rgba[1] as i32 - rgba[2] as i32).abs() <= 2);
+    }
+
+    #[test]
+    fn mf_h264_direct_nv12_into_succeeds() {
+        let w = 640usize;
+        let h = 360usize;
+        let cfg = openh264::encoder::EncoderConfig::new()
+            .set_bitrate_bps(4_000_000)
+            .max_frame_rate(60.0)
+            .enable_skip_frame(false);
+        let mut encoder = openh264::encoder::Encoder::with_api_config(
+            openh264::OpenH264API::from_source(),
+            cfg,
+        )
+        .expect("openh264 encoder");
+        let mut decoder = VideoDecoder::new();
+        let mut nv12_buf = vec![0u8; 3840 * 2160 * 3 / 2];
+
+        let rgb = vec![140u8; w * h * 3];
+        let yuv = openh264::formats::YUVBuffer::from_rgb_source(
+            openh264::formats::RgbSliceU8::new(&rgb, (w, h)),
+        );
+        for i in 0..5 {
+            let bs = encoder.encode(&yuv).expect("encode");
+            let res = decoder.decode_direct_nv12_into(
+                WireVideoCodec::H264,
+                &bs.to_vec(),
+                false,
+                true,
+                &mut nv12_buf,
+            );
+            let (dw, dh, backend) = res.expect("direct NV12 decode must succeed");
+            assert_eq!((dw, dh), (w as u32, h as u32));
+            if i == 0 {
+                eprintln!("Direct NV12 decode active backend: {backend}");
+            }
+        }
     }
 }

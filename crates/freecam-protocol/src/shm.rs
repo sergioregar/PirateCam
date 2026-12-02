@@ -39,6 +39,11 @@ pub const SHARED_MEM_TOTAL_SIZE: usize = SHARED_HEADER_SIZE + (SLOT_TOTAL_SIZE *
 
 /// Pixel format stored inside shared memory slots.
 pub const SHM_FORMAT_RGBA8: u32 = 1;
+/// Tight NV12 (Y plane followed by interleaved UV plane, 1.5 bytes/pixel).
+pub const SHM_FORMAT_NV12: u32 = 2;
+
+/// Reader capability bitmask stored in `SharedMemHeader::reader_caps`.
+pub const SHM_CAP_NV12: u64 = 1 << 0;
 
 /// Bitflags written by `freecam-desktop` to control DirectShow Virtual Camera orientation.
 pub const VCAM_FLAG_MIRROR_H: u32 = 1 << 0;
@@ -49,15 +54,20 @@ pub const VCAM_FLAG_FLIP_V: u32 = 1 << 1;
 pub struct SharedMemHeader {
     pub magic: u32,
     pub version: u32,
-    /// Index (`0` or `1`) of the most recently completed, stable readable frame slot.
+    /// Index (`0..SLOT_COUNT`) of the most recently completed, stable readable frame slot.
     pub front_slot: u32,
     /// 1 while Desktop is actively streaming frames, 0 when standby/stopped.
     pub active: u32,
     /// Monotonically increasing frame counter updated atomically on publish.
     pub frame_counter: u64,
     pub vcam_flags: u32,
-    pub _pad0: u32,
-    pub _reserved: [u64; 4],
+    /// Bitmask of active `SharedFrameReader` slots (`1 << slot`) for O(1) event signaling.
+    pub reader_slot_mask: u32,
+    /// Last reader heartbeat timestamp (`UNIX_EPOCH` microseconds).
+    pub last_reader_heartbeat_us: u64,
+    /// Capability bitmask advertised by connected VCam readers (e.g. `SHM_CAP_NV12`).
+    pub reader_caps: u64,
+    pub _reserved: [u64; 2],
 }
 
 #[repr(C)]

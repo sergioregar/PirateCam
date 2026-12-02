@@ -681,9 +681,9 @@ impl eframe::App for FreeCamDesktopApp {
             || self.wb_pending
         {
             ctx.request_repaint_after(Duration::from_millis(33));
-        } else if self.hidden_to_tray {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        } else if !self.show_preview || self.was_minimized {
+        } else if self.hidden_to_tray || self.was_minimized {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        } else if !self.show_preview {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else if self.tap_focus_reticle.is_some()
             || sim_stopping

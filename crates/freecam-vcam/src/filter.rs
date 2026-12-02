@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use freecam_protocol::shm::{VCAM_FLAG_FLIP_V, VCAM_FLAG_MIRROR_H};
+use freecam_protocol::shm::{SHM_FORMAT_NV12, VCAM_FLAG_FLIP_V, VCAM_FLAG_MIRROR_H};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, S_OK};
 use windows::Win32::Media::IReferenceClock;
 use windows::Win32::Media::DirectShow::{
@@ -37,7 +37,8 @@ use crate::media_type::{
     alloc_am_media_type, build_am_media_type, build_stream_config_caps, parse_format_spec,
 };
 use crate::pixel_convert::{
-    blit_rgba_to_dib_ex, blit_rgba_to_yuy2, render_standby_frame_ex, render_standby_frame_yuy2,
+    blit_nv12_to_dib_ex, blit_nv12_to_yuy2, blit_rgba_to_dib_ex, blit_rgba_to_yuy2,
+    render_standby_frame_ex, render_standby_frame_yuy2,
 };
 use crate::safe_com::{SafeIBaseFilter, SafeIPin};
 use crate::shm_io::SharedFrameReader;
@@ -256,34 +257,33 @@ fn run_push_loop(handles: ThreadStreamHandles, running: Arc<AtomicBool>) {
         let flip_v = (vcam_flags & VCAM_FLAG_FLIP_V) != 0;
         let mut drew_live = false;
         if let Some(ref reader) = shm_reader {
-            if let Some(true) = reader.visit_front_frame(|shm_rgba, src_w, src_h, seq| {
-                last_live_seq = seq;
-                if is_yuy2 {
-                    blit_rgba_to_yuy2(
-                        shm_rgba,
-                        src_w,
-                        src_h,
-                        dst_slice,
-                        out_w,
-                        out_h,
-                        mirror_h,
-                        flip_v,
-                    );
-                } else {
-                    blit_rgba_to_dib_ex(
-                        shm_rgba,
-                        src_w,
-                        src_h,
-                        dst_slice,
-                        out_w,
-                        out_h,
-                        spec.bpp,
-                        bottom_up,
-                        mirror_h,
-                        flip_v,
-                    );
-                }
-            }) {
+            if let Some(true) = reader.visit_front_frame_ex(
+                |shm_data, src_w, src_h, src_stride, shm_fmt, seq| {
+                    last_live_seq = seq;
+                    if shm_fmt == SHM_FORMAT_NV12 {
+                        if is_yuy2 {
+                            blit_nv12_to_yuy2(
+                                shm_data, src_w, src_h, src_stride, dst_slice, out_w, out_h,
+                                mirror_h, flip_v,
+                            );
+                        } else {
+                            blit_nv12_to_dib_ex(
+                                shm_data, src_w, src_h, src_stride, dst_slice, out_w, out_h,
+                                spec.bpp, bottom_up, mirror_h, flip_v,
+                            );
+                        }
+                    } else if is_yuy2 {
+                        blit_rgba_to_yuy2(
+                            shm_data, src_w, src_h, dst_slice, out_w, out_h, mirror_h, flip_v,
+                        );
+                    } else {
+                        blit_rgba_to_dib_ex(
+                            shm_data, src_w, src_h, dst_slice, out_w, out_h, spec.bpp,
+                            bottom_up, mirror_h, flip_v,
+                        );
+                    }
+                },
+            ) {
                 drew_live = true;
                 if !cached_standby.is_empty() {
                     cached_standby.clear();

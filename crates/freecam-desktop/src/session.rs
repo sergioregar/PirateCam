@@ -15,9 +15,9 @@ use freecam_protocol::camera::{
     ActiveCameraState, CameraCommand, DeviceCapabilities, ExposureMode, FocusMode,
     StabilizationMode, StreamTelemetry, WhiteBalanceMode,
 };
-use freecam_protocol::frame::{PacketType, WireFrame, frame_flags};
+use freecam_protocol::frame::{PacketType, WireFrame, WireVideoCodec, frame_flags};
 use freecam_protocol::relay::PeerRole;
-use freecam_protocol::shm::{VCAM_FLAG_FLIP_V, VCAM_FLAG_MIRROR_H};
+use freecam_protocol::shm::{SHM_FORMAT_NV12, VCAM_FLAG_FLIP_V, VCAM_FLAG_MIRROR_H};
 use freecam_transport::direct::{accept_reverse_phone, connect_direct, local_lan_ipv4};
 use freecam_transport::discovery::{DiscoveredPhone, DiscoveryRegistry};
 use freecam_transport::framing::now_micros;
@@ -582,6 +582,52 @@ fn build_preview_color_image(width: u32, height: u32, rgba: &[u8]) -> egui::Colo
     }
 }
 
+/// Downsamples & converts NV12 directly to a lightweight <=960px GUI preview `ColorImage`,
+/// skipping full-resolution RGBA conversion when Desktop preview is visible with NV12 SHM.
+fn build_preview_color_image_from_nv12(
+    width: u32,
+    height: u32,
+    stride: u32,
+    nv12: &[u8],
+) -> egui::ColorImage {
+    let w = width as usize;
+    let h = height as usize;
+    let st = (stride as usize).max(w);
+    let uv_base = st * h;
+    if w < 2 || h < 2 || nv12.len() < uv_base + st * (h / 2) {
+        return egui::ColorImage::default();
+    }
+    let max_dim = w.max(h);
+    let step = if max_dim > 960 { (max_dim + 959) / 960 } else { 1 };
+    let pw = (w + step - 1) / step;
+    let ph = (h + step - 1) / step;
+    let mut pixels = Vec::with_capacity(pw * ph);
+
+    for py in 0..ph {
+        let sy = (py * step).min(h - 1);
+        let y_row = &nv12[sy * st..sy * st + w];
+        let uv_row = &nv12[uv_base + (sy / 2) * st..uv_base + (sy / 2) * st + (w & !1)];
+        let mut sx = 0usize;
+        for _ in 0..pw {
+            let csx = sx.min(w - 1);
+            let uv_off = (csx & !1).min(uv_row.len().saturating_sub(2));
+            let c = 298 * ((y_row[csx] as i32) - 16);
+            let u = (uv_row[uv_off] as i32) - 128;
+            let v = (uv_row[uv_off + 1] as i32) - 128;
+            let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+            pixels.push(egui::Color32::from_rgba_premultiplied(r, g, b, 255));
+            sx += step;
+        }
+    }
+
+    egui::ColorImage {
+        size: [pw, ph],
+        pixels,
+    }
+}
+
 async fn run_simulator_session(
     shared: Arc<Mutex<SharedDesktopState>>,
     audio: AudioPusher,
@@ -689,13 +735,14 @@ async fn run_simulator_session(
 
         let want_preview =
             preview_visible.load(Ordering::Relaxed) && !window_minimized.load(Ordering::Relaxed);
-        let want_vcam = vcam_enabled.load(Ordering::Relaxed);
+        let vcam_on = vcam_enabled.load(Ordering::Relaxed);
+        let has_vcam_reader = vcam_on && shm.as_mut().ok().is_some_and(|w| w.has_active_readers());
 
         let mut preview_img: Option<egui::ColorImage> = None;
-        let vcam_pushed = if want_preview || want_vcam {
+        let vcam_pushed = if want_preview || has_vcam_reader {
             let (raw_w, raw_h, raw_rgba) = sim.render_next_frame();
             let (out_w, out_h) = transformed_dims(raw_w, raw_h, sim.state.rotation_deg);
-            if want_vcam {
+            if has_vcam_reader {
                 if let Ok(ref mut writer) = shm {
                     writer.set_vcam_flags(compute_vcam_flags(&vcam_mirror_h, &vcam_flip_v));
                     let pushed = writer.write_frame_with(out_w, out_h, cur_fps, now_micros(), |dst| {
@@ -718,8 +765,10 @@ async fn run_simulator_session(
                     false
                 }
             } else {
-                if let Ok(ref mut writer) = shm {
-                    writer.set_inactive();
+                if !vcam_on {
+                    if let Ok(ref mut writer) = shm {
+                        writer.set_inactive();
+                    }
                 }
                 let frame = transform_decoded_frame(
                     DecodedFrame::new_unpooled(raw_w, raw_h, raw_rgba, "Test Camera"),
@@ -737,8 +786,10 @@ async fn run_simulator_session(
                 false
             }
         } else {
-            if let Ok(ref mut writer) = shm {
-                writer.set_inactive();
+            if !vcam_on {
+                if let Ok(ref mut writer) = shm {
+                    writer.set_inactive();
+                }
             }
             false
         };
@@ -1200,6 +1251,8 @@ async fn run_network_session(
         let mut emit_flags: Vec<bool> = Vec::with_capacity(16);
         let mut last_preview_time = Instant::now() - Duration::from_secs(1);
         let mut caps_received_count = 0u32;
+        let mut idle_decode_paused = false;
+        let mut no_consumer_since: Option<Instant> = None;
         let mut transient_err: Option<String> = None;
         let mut clean_remote_stop = false;
 
@@ -1478,28 +1531,94 @@ async fn run_network_session(
 
                         let want_preview = preview_visible.load(Ordering::Relaxed)
                             && !window_minimized.load(Ordering::Relaxed);
-                        let want_vcam = vcam_enabled.load(Ordering::Relaxed);
-                        let need_pixels = want_preview || want_vcam;
+                        let vcam_on = vcam_enabled.load(Ordering::Relaxed);
+                        let has_vcam_reader =
+                            vcam_on && shm.as_mut().ok().is_some_and(|w| w.has_active_readers());
+                        let need_pixels = want_preview || has_vcam_reader;
+
                         if !need_pixels {
-                            decoder.clear_frame_pool();
+                            let since = no_consumer_since.get_or_insert_with(Instant::now);
+                            if !idle_decode_paused && since.elapsed() >= Duration::from_secs(1) {
+                                idle_decode_paused = true;
+                                decoder.clear_frame_pool();
+                            }
+                        } else {
+                            no_consumer_since = None;
+                            if idle_decode_paused {
+                                idle_decode_paused = false;
+                                let _ = send_cmd_wire(&tx, cmd_seq, &CameraCommand::RequestKeyframe).await;
+                                cmd_seq = cmd_seq.wrapping_add(1);
+                            }
                         }
 
-                        // Zero-copy direct-to-SHM fast path: when VCam is enabled with no rotation/mirror,
-                        // convert NV12 -> RGBA straight into the SHM back-buffer and wake Virtual Camera
-                        // immediately (eliminating a 33 MB memcpy/frame = 2 GB/s at 4K60!).
-                        let can_direct_shm =
-                            want_vcam && (rot % 360) == 0 && !mh && !mv && shm.is_ok();
+                        // Zero-copy direct-to-SHM fast paths (only when a Virtual Camera consumer
+                        // such as OBS/Discord/Zoom actually has Shared Memory open!):
+                        // 1. NV12 SHM fast path: writes tight NV12 directly from MF DXVA/MFT decoder
+                        //    to SHM (zero full-frame RGB conversion on Desktop + lossless AVX2 in VCam).
+                        // 2. RGBA SHM fast path: fallback for MJPEG / SW WB / older VCam DLL.
+                        let readers_nv12 = has_vcam_reader
+                            && shm.as_ref().ok().is_some_and(|w| w.readers_support_nv12());
+                        let can_direct_nv12_shm = readers_nv12
+                            && (rot % 360) == 0
+                            && !mh
+                            && !mv
+                            && sw_wb_kelvin.is_none();
+                        let can_direct_rgba_shm = has_vcam_reader
+                            && !can_direct_nv12_shm
+                            && (rot % 360) == 0
+                            && !mh
+                            && !mv
+                            && shm.is_ok();
 
                         let mut direct_emitted: Option<(u32, u32, &'static str)> = None;
                         let mut last_emitted: Option<(DecodedFrame, u64)> = None;
 
                         for (idx, vf) in slice.iter().enumerate() {
                             let is_cfg = vf.is_codec_config();
-                            // Only convert RGBA for the newest emitted frame in this burst (earlier
+                            if idle_decode_paused && !is_cfg {
+                                if emit_flags[idx] {
+                                    frame_seq += 1;
+                                    out_frames += 1;
+                                }
+                                continue;
+                            }
+                            // Only convert/copy pixels for the newest emitted frame in this burst (earlier
                             // inter-coded frames still decode into the codec DPB to keep P-frames intact).
                             let produce_rgba = !is_cfg && need_pixels && (last_emit_idx == Some(idx));
+                            let codec = vf.video_codec();
+                            let use_nv12_shm = produce_rgba
+                                && can_direct_nv12_shm
+                                && matches!(codec, WireVideoCodec::H264 | WireVideoCodec::H265);
 
-                            if produce_rgba && can_direct_shm {
+                            if use_nv12_shm {
+                                if let Ok(ref mut writer) = shm {
+                                    writer.set_vcam_flags(compute_vcam_flags(
+                                        &vcam_mirror_h,
+                                        &vcam_flip_v,
+                                    ));
+                                    let mut backend_out = decoder.active_h264_backend();
+                                    let published = writer.write_nv12_frame_dynamic(
+                                        active_target_fps,
+                                        vf.header.timestamp_us,
+                                        |dst| {
+                                            let (w, h, bname) = decoder.decode_direct_nv12_into(
+                                                codec,
+                                                &vf.payload,
+                                                is_cfg,
+                                                true,
+                                                dst,
+                                            )?;
+                                            backend_out = bname;
+                                            Some((w, h))
+                                        },
+                                    );
+                                    if let Some((w, h)) = published {
+                                        frame_seq += 1;
+                                        out_frames += 1;
+                                        direct_emitted = Some((w, h, backend_out));
+                                    }
+                                }
+                            } else if produce_rgba && can_direct_rgba_shm {
                                 if let Ok(ref mut writer) = shm {
                                     writer.set_vcam_flags(compute_vcam_flags(
                                         &vcam_mirror_h,
@@ -1511,7 +1630,7 @@ async fn run_network_session(
                                         vf.header.timestamp_us,
                                         |dst| {
                                             let (w, h, bname) = decoder.decode_direct_into(
-                                                vf.video_codec(),
+                                                codec,
                                                 &vf.payload,
                                                 is_cfg,
                                                 true,
@@ -1534,7 +1653,7 @@ async fn run_network_session(
                                     }
                                 }
                             } else if let Some(dec) =
-                                decoder.decode(vf.video_codec(), &vf.payload, is_cfg, produce_rgba)
+                                decoder.decode(codec, &vf.payload, is_cfg, produce_rgba)
                             {
                                 if produce_rgba {
                                     frame_seq += 1;
@@ -1574,8 +1693,12 @@ async fn run_network_session(
                             {
                                 last_preview_time = Instant::now();
                                 shm.as_ref().ok().and_then(|writer| {
-                                    writer.visit_published_front(|rgba, w, h| {
-                                        build_preview_color_image(w, h, rgba)
+                                    writer.visit_published_front_ex(|bytes, w, h, stride, fmt| {
+                                        if fmt == SHM_FORMAT_NV12 {
+                                            build_preview_color_image_from_nv12(w, h, stride, bytes)
+                                        } else {
+                                            build_preview_color_image(w, h, bytes)
+                                        }
                                     })
                                 })
                             } else {
@@ -1620,7 +1743,7 @@ async fn run_network_session(
                                 want_preview && last_preview_time.elapsed() >= preview_interval;
                             let mut preview_img: Option<egui::ColorImage> = None;
 
-                            let vcam_pushed = if want_vcam {
+                            let vcam_pushed = if has_vcam_reader {
                                 if let Ok(ref mut writer) = shm {
                                     writer.set_vcam_flags(compute_vcam_flags(
                                         &vcam_mirror_h,
@@ -1658,8 +1781,10 @@ async fn run_network_session(
                                     false
                                 }
                             } else {
-                                if let Ok(ref mut writer) = shm {
-                                    writer.set_inactive();
+                                if !vcam_on {
+                                    if let Ok(ref mut writer) = shm {
+                                        writer.set_inactive();
+                                    }
                                 }
                                 if build_preview_now {
                                     last_preview_time = Instant::now();
@@ -1703,7 +1828,7 @@ async fn run_network_session(
                                 request_ui_repaint(&repaint_ctx);
                             }
                         } else {
-                            if !want_vcam {
+                            if !vcam_on {
                                 if let Ok(ref mut writer) = shm {
                                     writer.set_inactive();
                                 }
@@ -1716,7 +1841,7 @@ async fn run_network_session(
                                 st.rx_fps = rx_fps_val;
                                 st.out_fps = out_fps_val;
                                 st.rx_bitrate_kbps = kbps;
-                                st.vcam_active = want_vcam && shm.is_ok();
+                                st.vcam_active = vcam_on && shm.is_ok();
                                 drop(st);
                                 if want_preview {
                                     request_ui_repaint(&repaint_ctx);

@@ -67,6 +67,40 @@ fn shm_writer_reader_and_com_class_factory_roundtrip() {
     }
     assert_eq!(frame_seq.windows(2).filter(|w| w[1] > w[0]).count(), 5);
 
+    // 1c. Verify active-reader tracking & SHM_FORMAT_NV12 roundtrip
+    assert!(writer.has_active_readers(), "writer should detect active readers");
+    assert!(writer.readers_support_nv12(), "active readers should advertise SHM_CAP_NV12");
+    let nv12_res = writer.write_nv12_frame_dynamic(60, 30000, |dst| {
+        let y_len = (w as usize) * (h as usize);
+        let uv_len = y_len / 2;
+        dst[..y_len].fill(180);
+        dst[y_len..y_len + uv_len].fill(128);
+        Some((w, h))
+    });
+    assert_eq!(nv12_res, Some((w, h)));
+    let mut visited_nv12 = false;
+    assert_eq!(
+        reader.visit_front_frame_ex(|bytes, vw, vh, vstride, vfmt, _seq| {
+            visited_nv12 = true;
+            assert_eq!((vw, vh, vstride), (w, h, w));
+            assert_eq!(vfmt, freecam_protocol::shm::SHM_FORMAT_NV12);
+            assert_eq!(bytes.len(), (w as usize) * (h as usize) * 3 / 2);
+        }),
+        Some(true)
+    );
+    assert!(visited_nv12);
+    let (rw2, rh2, _seq2, act2) = reader.read_into(&mut read_buf).expect("read_into NV12->RGBA");
+    assert!(act2 && (rw2, rh2) == (w, h));
+    assert!((read_buf[0] as i32 - read_buf[1] as i32).abs() <= 3);
+    drop(reader);
+    drop(reader_a);
+    drop(reader_b);
+    drop(reader_c);
+    assert!(
+        !writer.has_active_readers(),
+        "writer should detect zero readers after all readers drop"
+    );
+
     // 2. Verify DirectShow COM ClassFactory & Filter instantiation
     let mut factory_ptr = std::ptr::null_mut();
     let hr = unsafe {
