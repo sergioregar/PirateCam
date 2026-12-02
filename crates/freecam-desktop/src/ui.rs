@@ -23,15 +23,20 @@ use freecam_protocol::{DEFAULT_RELAY_PORT, DEFAULT_STREAM_PORT};
 use freecam_transport::public_net::generate_room_code;
 use freecam_transport::usb::AdbDevice;
 
+use crate::profiles::{
+    AdaptedProfilePlan, ProfileSettings, ProfileStore, adapt_profile_to_capabilities,
+    diff_profile_settings, is_optics_default, optics_reset_commands, validate_profile_name,
+};
 use crate::session::{
     ConnectOptions, ConnectTarget, ConnectionStatus, DesktopController, recommended_bitrate_kbps,
 };
 use crate::ui_widgets::{
-    ACCENT, ACCENT_BRIGHT, CANVAS_BG, CTRL_BG, CaptionButton, HAIRLINE, INK_MUTED, INK_PRIMARY,
-    INK_SECONDARY, IconKind, LED_AMBER, LED_GREEN, LED_RED, PANEL_BG, TOPBAR_BG, WELL_BG,
-    collapsible_section_header, crimson_slider_f32, crimson_slider_u32, format_with_commas,
-    icon_pill_button, paint_no_signal_backdrop, paint_no_signal_overlay, radio_lens_row,
-    segmented_tabs_3, toggle_switch, window_caption_button,
+    ACCENT, ACCENT_BRIGHT, ACCENT_SUBTLE, AMBER_SUBTLE, CANVAS_BG, CTRL_BG, CaptionButton,
+    GREEN_SUBTLE, HAIRLINE, INK_MUTED, INK_PRIMARY, INK_SECONDARY, IconKind, LED_AMBER, LED_GREEN,
+    LED_RED, PANEL_BG, TOPBAR_BG, WELL_BG, collapsible_section_header, crimson_slider_f32,
+    crimson_slider_u32, format_with_commas, icon_pill_button, paint_icon,
+    paint_no_signal_backdrop, paint_no_signal_overlay, radio_lens_row, segmented_tabs_3,
+    toggle_switch, window_caption_button,
 };
 use crate::updater::{CURRENT_VERSION, UpdateController, UpdateState};
 use crate::video_decoder::{PcCodecSupport, scan_pc_decoder_codecs};
@@ -105,6 +110,27 @@ pub struct FreeCamDesktopApp {
     show_grid: bool,
     tap_focus_reticle: Option<(f32, f32, Instant)>,
     action_notice: Option<(String, Instant)>,
+    action_notice_is_amber: bool,
+
+    // Persistent Profiles
+    profile_store: ProfileStore,
+    active_profile_id: Option<String>,
+    applied_baseline: Option<ProfileSettings>,
+    auto_profile_applied_session_id: u64,
+    show_profile_dropdown: bool,
+    profile_trigger_rect: Option<Rect>,
+    show_save_profile_modal: bool,
+    save_profile_name_draft: String,
+    save_profile_set_main: bool,
+    save_profile_error: Option<String>,
+    pending_load_after_save: Option<String>,
+    rename_profile_id: Option<String>,
+    rename_profile_draft: String,
+    rename_profile_error: Option<String>,
+    delete_profile_id: Option<String>,
+    unsaved_switch_target_id: Option<String>,
+    last_adaptation: Option<AdaptedProfilePlan>,
+    show_adaptation_modal: bool,
 
     // Collapsible sections across all tabs (all open by default)
     sec_status_open: bool,
@@ -242,6 +268,25 @@ impl FreeCamDesktopApp {
             show_grid: false,
             tap_focus_reticle: None,
             action_notice: None,
+            action_notice_is_amber: false,
+            profile_store: ProfileStore::load_default(),
+            active_profile_id: None,
+            applied_baseline: None,
+            auto_profile_applied_session_id: 0,
+            show_profile_dropdown: false,
+            profile_trigger_rect: None,
+            show_save_profile_modal: false,
+            save_profile_name_draft: String::new(),
+            save_profile_set_main: false,
+            save_profile_error: None,
+            pending_load_after_save: None,
+            rename_profile_id: None,
+            rename_profile_draft: String::new(),
+            rename_profile_error: None,
+            delete_profile_id: None,
+            unsaved_switch_target_id: None,
+            last_adaptation: None,
+            show_adaptation_modal: false,
             sec_status_open: false,
             sec_lenses_open: false,
             sec_stream_open: false,
@@ -323,6 +368,237 @@ impl FreeCamDesktopApp {
 
     fn set_notice(&mut self, msg: impl Into<String>) {
         self.action_notice = Some((msg.into(), Instant::now()));
+        self.action_notice_is_amber = false;
+    }
+
+    fn set_amber_notice(&mut self, msg: impl Into<String>) {
+        self.action_notice = Some((msg.into(), Instant::now()));
+        self.action_notice_is_amber = true;
+    }
+
+    fn capture_current_profile_settings(
+        &self,
+        state: &freecam_protocol::camera::ActiveCameraState,
+    ) -> ProfileSettings {
+        let manual_bps = self.ctrl.manual_bitrate_kbps.load(Ordering::Relaxed);
+        let active_dev = self.ctrl.audio.lock().active_device_name().to_string();
+        let audio_device = if active_dev.is_empty() || active_dev == "System Default" {
+            None
+        } else {
+            Some(active_dev)
+        };
+        ProfileSettings::from_live(
+            state,
+            manual_bps,
+            self.ctrl.vcam_enabled.load(Ordering::Relaxed),
+            self.ctrl.vcam_mirror_h.load(Ordering::Relaxed),
+            self.ctrl.vcam_flip_v.load(Ordering::Relaxed),
+            audio_device,
+            self.audio_gain,
+            self.audio_muted,
+            self.show_preview,
+            self.show_grid,
+        )
+    }
+
+    fn current_profile_diffs(
+        &self,
+        state: &freecam_protocol::camera::ActiveCameraState,
+    ) -> Vec<String> {
+        let current = self.capture_current_profile_settings(state);
+        if let Some(ref base) = self.applied_baseline {
+            diff_profile_settings(base, &current)
+        } else if let Some(ref aid) = self.active_profile_id {
+            if let Some(p) = self.profile_store.get(aid) {
+                return diff_profile_settings(&p.settings, &current);
+            }
+            Vec::new()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn persist_profile_store(&mut self) {
+        if let Err(e) = self.profile_store.save_default() {
+            self.set_notice(e);
+        }
+    }
+
+    fn apply_adapted_profile(
+        &mut self,
+        profile_id: &str,
+        plan: AdaptedProfilePlan,
+        is_auto_main: bool,
+    ) {
+        let eff = &plan.effective;
+        self.opt_fps = eff.camera.fps.clamp(24, 120);
+        self.ctrl.manual_bitrate_kbps.store(
+            if eff.camera.manual_bitrate {
+                eff.camera.bitrate_kbps
+            } else {
+                0
+            },
+            Ordering::Relaxed,
+        );
+
+        for cmd in &plan.commands {
+            self.ctrl.send_command(cmd.clone());
+        }
+
+        // Apply desktop Output settings
+        self.ctrl
+            .vcam_enabled
+            .store(eff.output.vcam_enabled, Ordering::Relaxed);
+        self.ctrl
+            .vcam_mirror_h
+            .store(eff.output.vcam_mirror_h, Ordering::Relaxed);
+        self.ctrl
+            .vcam_flip_v
+            .store(eff.output.vcam_flip_v, Ordering::Relaxed);
+        self.ctrl.sync_vcam_flags();
+
+        self.opt_audio = eff.output.audio_enabled;
+        self.audio_gain = eff.output.audio_gain.clamp(0.0, 2.0);
+        self.audio_muted = eff.output.audio_muted;
+        {
+            let mut eng = self.ctrl.audio.lock();
+            eng.set_gain(self.audio_gain);
+            eng.set_muted(self.audio_muted);
+            let _ = eng.select_device(eff.output.audio_device.as_deref());
+        }
+
+        if self.show_preview != eff.output.show_preview {
+            self.set_preview_visible(eff.output.show_preview);
+        }
+        self.show_grid = eff.output.show_grid;
+
+        // Sync live-throttled drafts
+        self.bitrate_draft_kbps = eff.camera.bitrate_kbps.clamp(250, 50_000);
+        self.bitrate_pending = false;
+        self.bitrate_last_sent = None;
+        self.focus_draft_diopters = eff.optics.manual_focus_diopters.max(0.0);
+        self.focus_pending = false;
+        self.focus_last_sent = None;
+        self.ev_draft_steps = eff.optics.ev_compensation;
+        self.ev_pending = false;
+        self.ev_last_sent = None;
+        self.iso_draft = eff.optics.manual_iso.max(50);
+        self.shutter_draft_us = ((eff.optics.manual_exposure_ns / 1000) as u32).max(50);
+        self.exp_pending = false;
+        self.exp_last_sent = None;
+        self.wb_draft_kelvin = eff.optics.manual_kelvin.clamp(2500, 9000);
+        self.wb_pending = false;
+        self.wb_last_sent = None;
+
+        self.active_profile_id = Some(profile_id.to_string());
+        self.profile_store.last_active_id = Some(profile_id.to_string());
+        let saved_ok = self.profile_store.save_default();
+        self.applied_baseline = Some(plan.effective.clone());
+
+        if let Err(e) = saved_ok {
+            self.set_notice(e);
+            return;
+        }
+
+        if !plan.adjustments.is_empty() {
+            let prefix = if is_auto_main { "Main profile" } else { "Profile" };
+            let msg = format!(
+                "{prefix} \"{}\" adapted for {} ({}×{} {}fps) — click for details",
+                plan.profile_name,
+                plan.device_name,
+                eff.camera.width,
+                eff.camera.height,
+                eff.camera.fps
+            );
+            self.last_adaptation = Some(plan);
+            self.set_amber_notice(msg);
+        } else {
+            self.last_adaptation = None;
+            let prefix = if is_auto_main { "Loaded Main profile" } else { "Loaded profile" };
+            self.set_notice(format!("{prefix} \"{}\"", plan.profile_name));
+        }
+    }
+
+    fn load_profile_now(
+        &mut self,
+        target_id: &str,
+        caps: Option<&freecam_protocol::camera::DeviceCapabilities>,
+        is_auto_main: bool,
+    ) {
+        let Some(profile) = self.profile_store.get(target_id).cloned() else {
+            return;
+        };
+        let audio_devices = self.ctrl.audio.lock().available_devices().to_vec();
+        let plan =
+            adapt_profile_to_capabilities(&profile, caps, &self.pc_codecs, &audio_devices);
+        self.apply_adapted_profile(target_id, plan, is_auto_main);
+    }
+
+    fn request_load_profile(
+        &mut self,
+        target_id: &str,
+        state: &freecam_protocol::camera::ActiveCameraState,
+        caps: Option<&freecam_protocol::camera::DeviceCapabilities>,
+    ) {
+        self.show_profile_dropdown = false;
+        let diffs = self.current_profile_diffs(state);
+        if self.active_profile_id.as_deref() == Some(target_id) && diffs.is_empty() {
+            return;
+        }
+        if !diffs.is_empty() {
+            self.unsaved_switch_target_id = Some(target_id.to_string());
+        } else {
+            self.load_profile_now(target_id, caps, false);
+        }
+    }
+
+    fn open_save_new_profile_modal(&mut self, suggested_name: &str, set_main: bool) {
+        self.show_profile_dropdown = false;
+        self.show_save_profile_modal = true;
+        self.save_profile_name_draft = suggested_name.to_string();
+        self.save_profile_set_main = set_main;
+        self.save_profile_error = None;
+    }
+
+    fn save_active_profile_changes(
+        &mut self,
+        state: &freecam_protocol::camera::ActiveCameraState,
+    ) -> bool {
+        let Some(active_id) = self.active_profile_id.clone() else {
+            return false;
+        };
+        let settings = self.capture_current_profile_settings(state);
+        let Some(name) = self.profile_store.get(&active_id).map(|p| p.name.clone()) else {
+            return false;
+        };
+        if self.profile_store.update_profile_settings(&active_id, settings.clone()) {
+            self.applied_baseline = Some(settings);
+            self.persist_profile_store();
+            self.set_notice(format!("Saved changes to \"{name}\""));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset_optics_to_default(&mut self) {
+        self.focus_draft_diopters = 0.0;
+        self.focus_pending = false;
+        self.focus_last_sent = None;
+        self.ev_draft_steps = 0;
+        self.ev_pending = false;
+        self.ev_last_sent = None;
+        self.iso_draft = 400;
+        self.shutter_draft_us = 16_667;
+        self.exp_pending = false;
+        self.exp_last_sent = None;
+        self.wb_draft_kelvin = 5500;
+        self.wb_pending = false;
+        self.wb_last_sent = None;
+        for cmd in optics_reset_commands() {
+            self.ctrl.send_command(cmd);
+        }
+        self.set_notice("Optics reset to default (AF-C · Auto AE · Auto WB)");
     }
 
     fn set_hidden_to_tray(&mut self, hide: bool, ctx: &egui::Context) {
@@ -741,6 +1017,10 @@ impl eframe::App for FreeCamDesktopApp {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
 
+        if self.applied_baseline.is_none() {
+            self.applied_baseline = Some(self.capture_current_profile_settings(&cam_state));
+        }
+
         if is_connected && !sim_stopping && session_id != 0 && session_id != self.handled_connect_session_id {
             self.handled_connect_session_id = session_id;
             self.show_connect_modal = false;
@@ -748,11 +1028,37 @@ impl eframe::App for FreeCamDesktopApp {
         } else if sim_stopping || (!is_connected && !matches!(status, ConnectionStatus::Connecting(_))) {
             self.show_perf_tips_modal = false;
             self.handled_connect_session_id = 0;
+            self.auto_profile_applied_session_id = 0;
         }
 
+        if is_connected
+            && !sim_stopping
+            && session_id != 0
+            && session_id != self.auto_profile_applied_session_id
+            && capabilities.is_some()
+        {
+            self.auto_profile_applied_session_id = session_id;
+            if let Some(main_id) = self.profile_store.main_profile().map(|p| p.id.clone()) {
+                self.load_profile_now(&main_id, capabilities.as_ref(), true);
+            } else {
+                let latest_cam = self.ctrl.shared.lock().camera_state.clone();
+                self.active_profile_id = None;
+                self.applied_baseline = Some(self.capture_current_profile_settings(&latest_cam));
+            }
+        }
+
+        let live_cam_for_profile = self.ctrl.shared.lock().camera_state.clone();
+        let profile_diffs = self.current_profile_diffs(&live_cam_for_profile);
+
         if let Some((_, ts)) = &self.action_notice {
-            if ts.elapsed() > Duration::from_secs(4) {
+            let ttl = if self.action_notice_is_amber {
+                Duration::from_secs(8)
+            } else {
+                Duration::from_secs(4)
+            };
+            if ts.elapsed() > ttl {
                 self.action_notice = None;
+                self.action_notice_is_amber = false;
             }
         }
 
@@ -851,6 +1157,115 @@ impl eframe::App for FreeCamDesktopApp {
                     {
                         self.ctrl
                             .connect(ConnectTarget::Simulator, self.connect_options());
+                    }
+
+                    // Profile Dropdown Trigger right next to Test Camera / Stop
+                    {
+                        let active_name = self
+                            .active_profile_id
+                            .as_deref()
+                            .and_then(|id| self.profile_store.get(id))
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Profiles");
+                        let is_dirty = !profile_diffs.is_empty();
+                        let trig_open = self.show_profile_dropdown;
+                        let trig_fill = if trig_open {
+                            ACCENT_SUBTLE
+                        } else if is_dirty {
+                            AMBER_SUBTLE
+                        } else {
+                            CTRL_BG
+                        };
+                        let trig_border = if trig_open {
+                            ACCENT_BRIGHT
+                        } else if is_dirty {
+                            LED_AMBER
+                        } else {
+                            HAIRLINE
+                        };
+
+                        let font = FontId::proportional(14.0);
+                        let label_galley = ui.painter().layout_no_wrap(
+                            active_name.to_string(),
+                            font.clone(),
+                            INK_PRIMARY,
+                        );
+                        let max_avail_trig = (ui.available_width() - 180.0).max(120.0);
+                        let trig_w = (label_galley.size().x + 62.0 + if is_dirty { 13.0 } else { 0.0 })
+                            .clamp(124.0, max_avail_trig.min(230.0));
+                        let (trig_rect, trig_resp) =
+                            ui.allocate_exact_size(Vec2::new(trig_w, 34.0), Sense::click());
+                        self.profile_trigger_rect = Some(trig_resp.rect);
+
+                        if ui.is_rect_visible(trig_rect) {
+                            let p = ui.painter();
+                            let hover_fill = if trig_resp.hovered() && !trig_open {
+                                crate::ui_widgets::CTRL_HOVER
+                            } else {
+                                trig_fill
+                            };
+                            p.rect_filled(trig_rect, CornerRadius::same(5), hover_fill);
+                            p.rect_stroke(
+                                trig_rect,
+                                CornerRadius::same(5),
+                                Stroke::new(1.0_f32, trig_border),
+                                StrokeKind::Inside,
+                            );
+
+                            let left_icon_x = trig_rect.left() + 17.0;
+                            paint_icon(
+                                p,
+                                Pos2::new(left_icon_x, trig_rect.center().y),
+                                14.0,
+                                IconKind::Layers,
+                                INK_PRIMARY,
+                            );
+
+                            let right_reserve = if is_dirty { 34.0 } else { 22.0 };
+                            let text_clip = Rect::from_min_max(
+                                Pos2::new(trig_rect.left() + 29.0, trig_rect.top()),
+                                Pos2::new((trig_rect.right() - right_reserve).max(trig_rect.left() + 40.0), trig_rect.bottom()),
+                            );
+                            p.with_clip_rect(text_clip).galley(
+                                Pos2::new(
+                                    text_clip.left(),
+                                    trig_rect.center().y - label_galley.size().y * 0.5,
+                                ),
+                                label_galley,
+                                INK_PRIMARY,
+                            );
+
+                            if is_dirty {
+                                p.circle_filled(
+                                    Pos2::new(trig_rect.right() - 26.0, trig_rect.center().y),
+                                    3.5,
+                                    LED_AMBER,
+                                );
+                            }
+
+                            paint_icon(
+                                p,
+                                Pos2::new(trig_rect.right() - 13.0, trig_rect.center().y),
+                                12.0,
+                                if trig_open {
+                                    IconKind::ChevronUp
+                                } else {
+                                    IconKind::ChevronDown
+                                },
+                                if trig_open { ACCENT_BRIGHT } else { INK_SECONDARY },
+                            );
+                        }
+
+                        if trig_resp
+                            .on_hover_text(if is_dirty {
+                                "Profiles (unsaved changes)"
+                            } else {
+                                "Camera, Optics & Output Profiles"
+                            })
+                            .clicked()
+                        {
+                            self.show_profile_dropdown = !self.show_profile_dropdown;
+                        }
                     }
 
                     if let Some(manifest) = update_state.manifest() {
@@ -1157,35 +1572,67 @@ impl eframe::App for FreeCamDesktopApp {
                 }
 
                 // Floating action notice pill inside bottom-right of viewfinder
-                if let Some((msg, _)) = &self.action_notice {
+                if let Some((msg, _)) = self.action_notice.clone() {
+                    let is_amber = self.action_notice_is_amber;
+                    let can_open_adapt = is_amber && self.last_adaptation.is_some();
                     let galley = ui.painter().layout_no_wrap(
-                        msg.clone(),
-                        FontId::proportional(13.5),
+                        msg,
+                        FontId::proportional(13.0),
                         INK_PRIMARY,
                     );
-                    let pill_w = galley.size().x + 24.0;
+                    let icon_pad = if is_amber { 22.0 } else { 0.0 };
+                    let pill_w = (galley.size().x + 26.0 + icon_pad).min((vf_rect.width() - 24.0).max(160.0));
                     let pill_h = 30.0_f32;
                     let pill_rect = Rect::from_min_size(
                         Pos2::new(vf_rect.right() - pill_w - 12.0, vf_rect.bottom() - pill_h - 12.0),
                         Vec2::new(pill_w, pill_h),
                     );
+                    let resp = ui.interact(
+                        pill_rect,
+                        ui.id().with("vf_action_notice_pill"),
+                        if can_open_adapt { Sense::click() } else { Sense::hover() },
+                    );
                     ui.painter().rect_filled(pill_rect, CornerRadius::same(5), PANEL_BG);
+                    if is_amber {
+                        ui.painter().rect_stroke(
+                            pill_rect,
+                            CornerRadius::same(5),
+                            Stroke::new(1.0_f32, HAIRLINE),
+                            StrokeKind::Inside,
+                        );
+                    }
                     ui.painter().rect_filled(
                         Rect::from_min_max(
                             Pos2::new(pill_rect.left() + 1.0, pill_rect.top() + 5.0),
                             Pos2::new(pill_rect.left() + 3.5, pill_rect.bottom() - 5.0),
                         ),
                         CornerRadius::same(1),
-                        ACCENT_BRIGHT,
+                        if is_amber { LED_AMBER } else { ACCENT_BRIGHT },
                     );
-                    ui.painter().galley(
+                    if is_amber {
+                        paint_icon(
+                            ui.painter(),
+                            Pos2::new(pill_rect.left() + 17.0, pill_rect.center().y),
+                            14.0,
+                            IconKind::Warning,
+                            LED_AMBER,
+                        );
+                    }
+                    let text_clip = Rect::from_min_max(
+                        Pos2::new(pill_rect.left() + 10.0 + icon_pad, pill_rect.top()),
+                        Pos2::new(pill_rect.right() - 8.0, pill_rect.bottom()),
+                    );
+                    ui.painter().with_clip_rect(text_clip).galley(
                         Pos2::new(
-                            pill_rect.center().x - galley.size().x * 0.5 + 1.0,
+                            text_clip.left(),
                             pill_rect.center().y - galley.size().y * 0.5,
                         ),
                         galley,
                         INK_PRIMARY,
                     );
+                    if can_open_adapt && resp.on_hover_text("Click to inspect adapted settings").clicked() {
+                        self.show_adaptation_modal = true;
+                    }
                 }
 
                 // --- Compact Centered Bottom Quick-Controls Dock ---
@@ -1483,9 +1930,37 @@ impl eframe::App for FreeCamDesktopApp {
             );
         }
 
-        // 4. Connect Modal Dialog, Performance Tips & Update Notification Modal
+        // 4. Profile Dropdown, Connect Modal Dialog, Profile Modals & Update Notification Modal
+        if self.show_profile_dropdown {
+            self.render_profile_dropdown(
+                ctx,
+                &live_cam_for_profile,
+                capabilities.as_ref(),
+                &profile_diffs,
+            );
+        }
         if self.show_connect_modal {
             self.render_connect_modal(ctx, &status);
+        }
+        if self.show_save_profile_modal {
+            self.render_save_profile_modal(ctx, &live_cam_for_profile, capabilities.as_ref());
+        }
+        if self.rename_profile_id.is_some() {
+            self.render_rename_profile_modal(ctx);
+        }
+        if self.unsaved_switch_target_id.is_some() {
+            self.render_unsaved_confirm_modal(
+                ctx,
+                &live_cam_for_profile,
+                capabilities.as_ref(),
+                &profile_diffs,
+            );
+        }
+        if self.delete_profile_id.is_some() {
+            self.render_delete_profile_modal(ctx);
+        }
+        if self.show_adaptation_modal {
+            self.render_adaptation_modal(ctx, &live_cam_for_profile);
         }
         if self.show_perf_tips_modal {
             self.render_perf_tips_modal(ctx);
@@ -1502,6 +1977,1212 @@ impl eframe::App for FreeCamDesktopApp {
 }
 
 impl FreeCamDesktopApp {
+    fn render_profile_dropdown(
+        &mut self,
+        ctx: &egui::Context,
+        state: &freecam_protocol::camera::ActiveCameraState,
+        caps: Option<&freecam_protocol::camera::DeviceCapabilities>,
+        profile_diffs: &[String],
+    ) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_profile_dropdown = false;
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        let dd_w = 360.0_f32.min((screen.width() - 24.0).max(260.0));
+        let anchor = self
+            .profile_trigger_rect
+            .unwrap_or_else(|| Rect::from_min_size(Pos2::new(400.0, 44.0), Vec2::new(160.0, 34.0)));
+        let dd_x = anchor
+            .left()
+            .clamp(screen.left() + 8.0, (screen.right() - dd_w - 8.0).max(screen.left() + 8.0));
+        let dd_y = (anchor.bottom() + 6.0).min(screen.bottom() - 120.0);
+
+        let is_dirty = !profile_diffs.is_empty();
+        let active_name = self
+            .active_profile_id
+            .as_deref()
+            .and_then(|id| self.profile_store.get(id))
+            .map(|p| p.name.clone());
+
+        let mut close_after = false;
+        let mut load_target: Option<String> = None;
+        let mut toggle_main_target: Option<String> = None;
+        let mut rename_target: Option<(String, String)> = None;
+        let mut delete_target: Option<String> = None;
+        let mut save_current_clicked = false;
+        let mut save_new_clicked = false;
+
+        let area_resp = egui::Area::new(egui::Id::new("piratecam_profile_dropdown"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(dd_x, dd_y))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(dd_w - 28.0);
+                        ui.set_max_width(dd_w - 28.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+
+                        // Header row: PROFILES + optional Unsaved badge
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("PROFILES")
+                                    .font(FontId::monospace(11.0))
+                                    .color(INK_MUTED),
+                            );
+                            if is_dirty {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    Frame::NONE
+                                        .fill(AMBER_SUBTLE)
+                                        .stroke(Stroke::new(1.0_f32, LED_AMBER))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                let (dr, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(6.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(dr.center(), 3.0, LED_AMBER);
+                                                ui.label(
+                                                    RichText::new("Unsaved")
+                                                        .font(FontId::proportional(11.5))
+                                                        .color(LED_AMBER),
+                                                );
+                                            });
+                                        });
+                                });
+                            }
+                        });
+
+                        if self.profile_store.profiles.is_empty() {
+                            Frame::NONE
+                                .fill(WELL_BG)
+                                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(16, 18))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.vertical_centered(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        let (ir, _) =
+                                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                                        paint_icon(
+                                            ui.painter(),
+                                            ir.center(),
+                                            26.0,
+                                            IconKind::Layers,
+                                            INK_MUTED,
+                                        );
+                                        ui.label(
+                                            RichText::new("No profiles saved yet")
+                                                .font(FontId::proportional(14.5))
+                                                .strong()
+                                                .color(INK_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "Save your Camera, Optics, and Output setup for one-click loading.",
+                                            )
+                                            .font(FontId::proportional(12.5))
+                                            .color(INK_MUTED),
+                                        );
+                                    });
+                                });
+
+                            if icon_pill_button(
+                                ui,
+                                None,
+                                "+ Create First Profile",
+                                ACCENT,
+                                Color32::WHITE,
+                                ACCENT_BRIGHT,
+                                Vec2::new(ui.available_width(), 34.0),
+                            )
+                            .clicked()
+                            {
+                                save_new_clicked = true;
+                            }
+                        } else {
+                            let max_list_h = 240.0_f32;
+                            ScrollArea::vertical()
+                                .max_height(max_list_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    for profile in &self.profile_store.profiles {
+                                        let is_active =
+                                            self.active_profile_id.as_deref() == Some(&profile.id);
+                                        let row_fill =
+                                            if is_active { ACCENT_SUBTLE } else { WELL_BG };
+                                        let row_stroke =
+                                            if is_active { ACCENT } else { HAIRLINE };
+                                        let inner_w = ui.available_width();
+                                        let row_resp = Frame::NONE
+                                            .fill(row_fill)
+                                            .stroke(Stroke::new(1.0_f32, row_stroke))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(10, 9))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width((inner_w - 22.0).max(200.0));
+                                                ui.horizontal(|ui| {
+                                                    let info_w =
+                                                        (ui.available_width() - 82.0).max(120.0);
+                                                    let info_resp = ui
+                                                        .allocate_ui_with_layout(
+                                                            Vec2::new(info_w, 34.0),
+                                                            Layout::top_down(Align::LEFT),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(&profile.name)
+                                                                                .font(FontId::proportional(13.5))
+                                                                                .strong()
+                                                                                .color(INK_PRIMARY),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                    if profile.is_main {
+                                                                        Frame::NONE
+                                                                            .fill(ACCENT_SUBTLE)
+                                                                            .stroke(Stroke::new(1.0_f32, ACCENT))
+                                                                            .corner_radius(CornerRadius::same(4))
+                                                                            .inner_margin(Margin::symmetric(6, 1))
+                                                                            .show(ui, |ui| {
+                                                                                ui.label(
+                                                                                    RichText::new("★ MAIN")
+                                                                                        .font(FontId::monospace(10.0))
+                                                                                        .color(ACCENT_BRIGHT),
+                                                                                );
+                                                                            });
+                                                                    }
+                                                                });
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(profile.compact_summary())
+                                                                            .font(FontId::monospace(11.0))
+                                                                            .color(if is_active {
+                                                                                INK_SECONDARY
+                                                                            } else {
+                                                                                INK_MUTED
+                                                                            }),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            },
+                                                        )
+                                                        .response
+                                                        .interact(Sense::click());
+
+                                                    if info_resp
+                                                        .on_hover_text(format!("Load profile \"{}\"", profile.name))
+                                                        .clicked()
+                                                    {
+                                                        load_target = Some(profile.id.clone());
+                                                    }
+
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                                            let mut icon_btn =
+                                                                |id_tag: &str,
+                                                                 kind: IconKind,
+                                                                 col: Color32,
+                                                                 tip: &str|
+                                                                 -> bool {
+                                                                    let (r, resp) = ui.allocate_exact_size(
+                                                                        Vec2::splat(22.0),
+                                                                        Sense::click(),
+                                                                    );
+                                                                    let _ = id_tag;
+                                                                    if resp.hovered() {
+                                                                        ui.painter().rect_filled(
+                                                                            r,
+                                                                            CornerRadius::same(4),
+                                                                            crate::ui_widgets::CTRL_HOVER,
+                                                                        );
+                                                                    }
+                                                                    paint_icon(
+                                                                        ui.painter(),
+                                                                        r.center(),
+                                                                        13.0,
+                                                                        kind,
+                                                                        col,
+                                                                    );
+                                                                    resp.on_hover_text(tip).clicked()
+                                                                };
+
+                                                            if icon_btn(
+                                                                "del",
+                                                                IconKind::Trash,
+                                                                INK_MUTED,
+                                                                "Delete Profile",
+                                                            ) {
+                                                                delete_target = Some(profile.id.clone());
+                                                            }
+                                                            if icon_btn(
+                                                                "ren",
+                                                                IconKind::Pencil,
+                                                                INK_SECONDARY,
+                                                                "Rename Profile",
+                                                            ) {
+                                                                rename_target = Some((
+                                                                    profile.id.clone(),
+                                                                    profile.name.clone(),
+                                                                ));
+                                                            }
+                                                            if icon_btn(
+                                                                "main",
+                                                                if profile.is_main {
+                                                                    IconKind::StarFilled
+                                                                } else {
+                                                                    IconKind::StarOutline
+                                                                },
+                                                                if profile.is_main {
+                                                                    LED_AMBER
+                                                                } else {
+                                                                    INK_MUTED
+                                                                },
+                                                                if profile.is_main {
+                                                                    "Main (Default) profile — click to unset"
+                                                                } else {
+                                                                    "Set as Main (Default) profile"
+                                                                },
+                                                            ) {
+                                                                toggle_main_target =
+                                                                    Some(profile.id.clone());
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            })
+                                            .response;
+                                        let _ = row_resp;
+                                    }
+                                });
+
+                            soft_divider(ui);
+
+                            if let Some(ref aname) = active_name {
+                                if is_dirty {
+                                    let save_lbl = format!("Save Changes to \"{aname}\"");
+                                    if icon_pill_button(
+                                        ui,
+                                        None,
+                                        &save_lbl,
+                                        ACCENT,
+                                        Color32::WHITE,
+                                        ACCENT_BRIGHT,
+                                        Vec2::new(ui.available_width(), 34.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        save_current_clicked = true;
+                                    }
+                                }
+                            }
+
+                            if icon_pill_button(
+                                ui,
+                                None,
+                                "+ Save as New Profile...",
+                                CTRL_BG,
+                                INK_PRIMARY,
+                                HAIRLINE,
+                                Vec2::new(ui.available_width(), 34.0),
+                            )
+                            .clicked()
+                            {
+                                save_new_clicked = true;
+                            }
+
+                            ui.label(
+                                RichText::new("Stores Camera, Optics & Output settings")
+                                    .font(FontId::proportional(11.5))
+                                    .color(INK_MUTED),
+                            );
+                        }
+                    });
+            })
+            .response;
+
+        if let Some(tid) = load_target {
+            self.request_load_profile(&tid, state, caps);
+            return;
+        }
+        if let Some(mid) = toggle_main_target {
+            if let Some(is_main_now) = self.profile_store.toggle_main_profile(&mid) {
+                let pname = self
+                    .profile_store
+                    .get(&mid)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                self.persist_profile_store();
+                if is_main_now {
+                    self.set_notice(format!("\"{pname}\" set as Main profile"));
+                } else {
+                    self.set_notice(format!("Unset \"{pname}\" as Main profile"));
+                }
+            }
+        }
+        if let Some((rid, rname)) = rename_target {
+            self.show_profile_dropdown = false;
+            self.rename_profile_id = Some(rid);
+            self.rename_profile_draft = rname;
+            self.rename_profile_error = None;
+            return;
+        }
+        if let Some(did) = delete_target {
+            self.show_profile_dropdown = false;
+            self.delete_profile_id = Some(did);
+            return;
+        }
+        if save_current_clicked {
+            self.save_active_profile_changes(state);
+            self.show_profile_dropdown = false;
+            return;
+        }
+        if save_new_clicked {
+            let suggested = format!("Profile {}", self.profile_store.profiles.len() + 1);
+            let default_main = self.profile_store.main_profile().is_none();
+            self.open_save_new_profile_modal(&suggested, default_main);
+            return;
+        }
+
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                let inside_dd = area_resp.rect.contains(pos);
+                let inside_trig = anchor.contains(pos);
+                if !inside_dd && !inside_trig {
+                    close_after = true;
+                }
+            }
+        }
+        if close_after {
+            self.show_profile_dropdown = false;
+        }
+    }
+
+    fn render_save_profile_modal(
+        &mut self,
+        ctx: &egui::Context,
+        state: &freecam_protocol::camera::ActiveCameraState,
+        caps: Option<&freecam_protocol::camera::DeviceCapabilities>,
+    ) {
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("piratecam_save_profile_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(5, 5, 7, 165),
+                );
+            });
+
+        let modal_w = (screen.width() - 32.0).clamp(360.0, 446.0);
+        let snap = self.capture_current_profile_settings(state);
+        let mut open = true;
+        let mut do_save = false;
+        let mut do_cancel = false;
+
+        egui::Window::new("Save New Profile")
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(modal_w, 0.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                let w = ui.available_width();
+
+                ui.label(
+                    RichText::new("Profile Name")
+                        .font(FontId::proportional(13.5))
+                        .color(INK_SECONDARY),
+                );
+                let edit_resp = compact_text_input(ui, &mut self.save_profile_name_draft, w, false);
+                if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_save = true;
+                }
+
+                if let Some(ref err) = self.save_profile_error {
+                    ui.label(
+                        RichText::new(err)
+                            .font(FontId::proportional(12.5))
+                            .color(LED_RED),
+                    );
+                }
+
+                ui.horizontal(|ui| {
+                    let (cb_r, cb_resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                    ui.painter().rect_filled(
+                        cb_r,
+                        CornerRadius::same(4),
+                        if self.save_profile_set_main { ACCENT } else { WELL_BG },
+                    );
+                    ui.painter().rect_stroke(
+                        cb_r,
+                        CornerRadius::same(4),
+                        Stroke::new(
+                            1.0_f32,
+                            if self.save_profile_set_main { ACCENT_BRIGHT } else { HAIRLINE },
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    if self.save_profile_set_main {
+                        paint_icon(ui.painter(), cb_r.center(), 12.0, IconKind::Check, Color32::WHITE);
+                    }
+                    let lbl_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new("Set as Main (Default) profile")
+                                .font(FontId::proportional(13.5))
+                                .color(INK_PRIMARY),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if cb_resp.clicked() || lbl_resp.clicked() {
+                        self.save_profile_set_main = !self.save_profile_set_main;
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Auto-loads on connect; adapts automatically if a phone doesn't support a setting.",
+                    )
+                    .font(FontId::proportional(12.0))
+                    .color(INK_MUTED),
+                );
+
+                Frame::NONE
+                    .fill(WELL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(
+                            RichText::new("INCLUDED SETTINGS SNAPSHOT")
+                                .font(FontId::monospace(10.5))
+                                .color(INK_MUTED),
+                        );
+                        for (dot_col, cat, val) in [
+                            (ACCENT_BRIGHT, "Camera", snap.camera_summary()),
+                            (LED_AMBER, "Optics", snap.optics_summary()),
+                            (LED_GREEN, "Output", snap.output_summary()),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (dr, _) =
+                                    ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 3.5, dot_col);
+                                ui.label(
+                                    RichText::new(cat)
+                                        .font(FontId::proportional(12.5))
+                                        .strong()
+                                        .color(INK_PRIMARY),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(val)
+                                            .font(FontId::monospace(11.0))
+                                            .color(INK_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        }
+                    });
+
+                ui.horizontal(|ui| {
+                    let cancel_w = 96.0_f32;
+                    let save_w = (ui.available_width() - cancel_w - 8.0).max(160.0);
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Save Profile",
+                        ACCENT,
+                        Color32::WHITE,
+                        ACCENT_BRIGHT,
+                        Vec2::new(save_w, 36.0),
+                    )
+                    .clicked()
+                    {
+                        do_save = true;
+                    }
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Cancel",
+                        CTRL_BG,
+                        INK_PRIMARY,
+                        HAIRLINE,
+                        Vec2::new(cancel_w, 36.0),
+                    )
+                    .clicked()
+                    {
+                        do_cancel = true;
+                    }
+                });
+            });
+
+        if !open || do_cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_save_profile_modal = false;
+            self.pending_load_after_save = None;
+            self.save_profile_error = None;
+            return;
+        }
+        if do_save {
+            match self.profile_store.add_profile(
+                &self.save_profile_name_draft,
+                snap.clone(),
+                self.save_profile_set_main,
+            ) {
+                Ok(new_id) => {
+                    let saved_name = self
+                        .profile_store
+                        .get(&new_id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default();
+                    self.active_profile_id = Some(new_id);
+                    self.applied_baseline = Some(snap);
+                    self.persist_profile_store();
+                    self.show_save_profile_modal = false;
+                    self.save_profile_error = None;
+                    if let Some(next_id) = self.pending_load_after_save.take() {
+                        self.load_profile_now(&next_id, caps, false);
+                    } else {
+                        self.set_notice(format!("Saved profile \"{saved_name}\""));
+                    }
+                }
+                Err(e) => {
+                    self.save_profile_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn render_rename_profile_modal(&mut self, ctx: &egui::Context) {
+        let Some(ref target_id) = self.rename_profile_id.clone() else {
+            return;
+        };
+        let Some(current_name) = self.profile_store.get(target_id).map(|p| p.name.clone()) else {
+            self.rename_profile_id = None;
+            return;
+        };
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("piratecam_rename_profile_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(5, 5, 7, 165),
+                );
+            });
+
+        let modal_w = (screen.width() - 32.0).clamp(340.0, 420.0);
+        let mut open = true;
+        let mut do_save = false;
+        let mut do_cancel = false;
+
+        egui::Window::new("Rename Profile")
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(modal_w, 0.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                let w = ui.available_width();
+
+                Frame::NONE
+                    .fill(WELL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(11))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Current name:")
+                                    .font(FontId::proportional(13.0))
+                                    .color(INK_MUTED),
+                            );
+                            ui.label(
+                                RichText::new(&current_name)
+                                    .font(FontId::monospace(12.5))
+                                    .color(INK_PRIMARY),
+                            );
+                        });
+                    });
+
+                ui.label(
+                    RichText::new("New Profile Name")
+                        .font(FontId::proportional(13.5))
+                        .color(INK_SECONDARY),
+                );
+                let edit_resp = compact_text_input(ui, &mut self.rename_profile_draft, w, false);
+                if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_save = true;
+                }
+                if let Some(ref err) = self.rename_profile_error {
+                    ui.label(
+                        RichText::new(err)
+                            .font(FontId::proportional(12.5))
+                            .color(LED_RED),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Profile names must be unique (max 40 characters).")
+                            .font(FontId::proportional(12.0))
+                            .color(INK_MUTED),
+                    );
+                }
+
+                ui.horizontal(|ui| {
+                    let cancel_w = 96.0_f32;
+                    let save_w = (ui.available_width() - cancel_w - 8.0).max(160.0);
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Save Name",
+                        ACCENT,
+                        Color32::WHITE,
+                        ACCENT_BRIGHT,
+                        Vec2::new(save_w, 36.0),
+                    )
+                    .clicked()
+                    {
+                        do_save = true;
+                    }
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Cancel",
+                        CTRL_BG,
+                        INK_PRIMARY,
+                        HAIRLINE,
+                        Vec2::new(cancel_w, 36.0),
+                    )
+                    .clicked()
+                    {
+                        do_cancel = true;
+                    }
+                });
+            });
+
+        if !open || do_cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.rename_profile_id = None;
+            self.rename_profile_error = None;
+            return;
+        }
+        if do_save {
+            let valid = validate_profile_name(
+                &self.rename_profile_draft,
+                &self.profile_store.profiles,
+                Some(target_id),
+            );
+            match valid {
+                Ok(_) => {
+                    if let Ok(clean) = self
+                        .profile_store
+                        .rename_profile(target_id, &self.rename_profile_draft)
+                    {
+                        self.persist_profile_store();
+                        self.rename_profile_id = None;
+                        self.rename_profile_error = None;
+                        self.set_notice(format!("Renamed profile to \"{clean}\""));
+                    }
+                }
+                Err(e) => {
+                    self.rename_profile_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn render_unsaved_confirm_modal(
+        &mut self,
+        ctx: &egui::Context,
+        state: &freecam_protocol::camera::ActiveCameraState,
+        caps: Option<&freecam_protocol::camera::DeviceCapabilities>,
+        profile_diffs: &[String],
+    ) {
+        let Some(ref target_id) = self.unsaved_switch_target_id.clone() else {
+            return;
+        };
+        let target_name = self
+            .profile_store
+            .get(target_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Selected Profile".into());
+        let active_name = self
+            .active_profile_id
+            .as_deref()
+            .and_then(|id| self.profile_store.get(id))
+            .map(|p| p.name.clone());
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("piratecam_unsaved_profile_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(5, 5, 7, 165),
+                );
+            });
+
+        let modal_w = (screen.width() - 32.0).clamp(360.0, 464.0);
+        let mut open = true;
+        let mut action: Option<u8> = None; // 1 = Save & Switch, 2 = Discard, 3 = Cancel
+
+        egui::Window::new("Unsaved Profile Changes")
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(modal_w, 0.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+
+                Frame::NONE
+                    .fill(WELL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let headline = match &active_name {
+                            Some(n) => format!("You have unsaved changes in \"{n}\"."),
+                            None => "Your current camera settings are not saved to a profile.".into(),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let (wr, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            paint_icon(ui.painter(), wr.center(), 15.0, IconKind::Warning, LED_AMBER);
+                            ui.label(
+                                RichText::new(headline)
+                                    .font(FontId::proportional(14.0))
+                                    .strong()
+                                    .color(INK_PRIMARY),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "Loading \"{target_name}\" will discard these edits unless you save first:"
+                            ))
+                            .font(FontId::proportional(12.5))
+                            .color(INK_SECONDARY),
+                        );
+
+                        for item in profile_diffs.iter().take(6) {
+                            ui.label(
+                                RichText::new(format!("• {item}"))
+                                    .font(FontId::monospace(11.5))
+                                    .color(LED_AMBER),
+                            );
+                        }
+                        if profile_diffs.len() > 6 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "...and {} more change(s)",
+                                    profile_diffs.len() - 6
+                                ))
+                                .font(FontId::monospace(11.0))
+                                .color(INK_MUTED),
+                            );
+                        }
+                    });
+
+                ui.horizontal(|ui| {
+                    let cancel_w = 84.0_f32;
+                    let discard_w = 104.0_f32;
+                    let save_w = (ui.available_width() - cancel_w - discard_w - 16.0).max(140.0);
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Save & Switch",
+                        ACCENT,
+                        Color32::WHITE,
+                        ACCENT_BRIGHT,
+                        Vec2::new(save_w, 36.0),
+                    )
+                    .clicked()
+                    {
+                        action = Some(1);
+                    }
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Discard",
+                        ACCENT_SUBTLE,
+                        ACCENT_BRIGHT,
+                        ACCENT,
+                        Vec2::new(discard_w, 36.0),
+                    )
+                    .clicked()
+                    {
+                        action = Some(2);
+                    }
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Cancel",
+                        CTRL_BG,
+                        INK_PRIMARY,
+                        HAIRLINE,
+                        Vec2::new(cancel_w, 36.0),
+                    )
+                    .clicked()
+                    {
+                        action = Some(3);
+                    }
+                });
+            });
+
+        if !open || action == Some(3) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.unsaved_switch_target_id = None;
+            return;
+        }
+        match action {
+            Some(1) => {
+                self.unsaved_switch_target_id = None;
+                if self.save_active_profile_changes(state) {
+                    self.load_profile_now(target_id, caps, false);
+                } else {
+                    self.pending_load_after_save = Some(target_id.clone());
+                    let suggested = format!("Profile {}", self.profile_store.profiles.len() + 1);
+                    let default_main = self.profile_store.main_profile().is_none();
+                    self.open_save_new_profile_modal(&suggested, default_main);
+                }
+            }
+            Some(2) => {
+                self.unsaved_switch_target_id = None;
+                self.load_profile_now(target_id, caps, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_delete_profile_modal(&mut self, ctx: &egui::Context) {
+        let Some(ref target_id) = self.delete_profile_id.clone() else {
+            return;
+        };
+        let Some(pname) = self.profile_store.get(target_id).map(|p| p.name.clone()) else {
+            self.delete_profile_id = None;
+            return;
+        };
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("piratecam_delete_profile_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(5, 5, 7, 165),
+                );
+            });
+
+        let modal_w = (screen.width() - 32.0).clamp(320.0, 400.0);
+        let mut open = true;
+        let mut do_delete = false;
+        let mut do_cancel = false;
+
+        egui::Window::new("Delete Profile")
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(modal_w, 0.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                Frame::NONE
+                    .fill(WELL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(
+                            RichText::new(format!("Remove profile \"{pname}\"?"))
+                                .font(FontId::proportional(14.0))
+                                .strong()
+                                .color(INK_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "This permanently deletes the saved Camera, Optics, and Output preset.",
+                            )
+                            .font(FontId::proportional(12.5))
+                            .color(INK_MUTED),
+                        );
+                    });
+
+                ui.horizontal(|ui| {
+                    let cancel_w = 96.0_f32;
+                    let del_w = (ui.available_width() - cancel_w - 8.0).max(160.0);
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Delete Profile",
+                        ACCENT,
+                        Color32::WHITE,
+                        ACCENT_BRIGHT,
+                        Vec2::new(del_w, 36.0),
+                    )
+                    .clicked()
+                    {
+                        do_delete = true;
+                    }
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Cancel",
+                        CTRL_BG,
+                        INK_PRIMARY,
+                        HAIRLINE,
+                        Vec2::new(cancel_w, 36.0),
+                    )
+                    .clicked()
+                    {
+                        do_cancel = true;
+                    }
+                });
+            });
+
+        if !open || do_cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.delete_profile_id = None;
+            return;
+        }
+        if do_delete {
+            if self.profile_store.delete_profile(target_id) {
+                if self.active_profile_id.as_deref() == Some(target_id) {
+                    self.active_profile_id = None;
+                    self.applied_baseline = None;
+                }
+                self.persist_profile_store();
+                self.set_notice(format!("Deleted profile \"{pname}\""));
+            }
+            self.delete_profile_id = None;
+        }
+    }
+
+    fn render_adaptation_modal(
+        &mut self,
+        ctx: &egui::Context,
+        state: &freecam_protocol::camera::ActiveCameraState,
+    ) {
+        let Some(plan) = self.last_adaptation.clone() else {
+            self.show_adaptation_modal = false;
+            return;
+        };
+        let _ = state;
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("piratecam_adapt_profile_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(5, 5, 7, 165),
+                );
+            });
+
+        let modal_w = (screen.width() - 32.0).clamp(380.0, 520.0);
+        let mut open = true;
+        let mut save_adapted = false;
+        let mut dismiss = false;
+
+        egui::Window::new("Profile Adjusted to Phone Hardware")
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(modal_w, 0.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(16, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "\"{}\" on {}",
+                            plan.profile_name, plan.device_name
+                        ))
+                        .font(FontId::proportional(13.5))
+                        .strong()
+                        .color(INK_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Frame::NONE
+                            .fill(GREEN_SUBTLE)
+                            .stroke(Stroke::new(1.0_f32, LED_GREEN))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Non-destructive")
+                                        .font(FontId::monospace(10.5))
+                                        .color(LED_GREEN),
+                                );
+                            });
+                    });
+                });
+
+                ui.label(
+                    RichText::new(
+                        "Your saved profile stays intact — only unsupported settings were adjusted for this device:",
+                    )
+                    .font(FontId::proportional(12.5))
+                    .color(INK_SECONDARY),
+                );
+
+                Frame::NONE
+                    .fill(WELL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        for adj in &plan.adjustments {
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(92.0, 18.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&adj.field)
+                                                .font(FontId::proportional(12.5))
+                                                .color(INK_MUTED),
+                                        );
+                                    },
+                                );
+                                ui.label(
+                                    RichText::new(&adj.transition)
+                                        .font(FontId::monospace(11.5))
+                                        .color(if adj.adapted { LED_AMBER } else { INK_PRIMARY }),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(&adj.reason)
+                                            .font(FontId::proportional(11.5))
+                                            .color(if adj.adapted { INK_MUTED } else { LED_GREEN }),
+                                    );
+                                });
+                            });
+                        }
+                    });
+
+                ui.horizontal(|ui| {
+                    let dismiss_w = 90.0_f32;
+                    let save_w = (ui.available_width() - dismiss_w - 8.0).max(180.0);
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Save Adapted as New Profile...",
+                        CTRL_BG,
+                        INK_PRIMARY,
+                        HAIRLINE,
+                        Vec2::new(save_w, 34.0),
+                    )
+                    .clicked()
+                    {
+                        save_adapted = true;
+                    }
+                    if icon_pill_button(
+                        ui,
+                        None,
+                        "Dismiss",
+                        Color32::TRANSPARENT,
+                        INK_PRIMARY,
+                        HAIRLINE,
+                        Vec2::new(dismiss_w, 34.0),
+                    )
+                    .clicked()
+                    {
+                        dismiss = true;
+                    }
+                });
+            });
+
+        if !open || dismiss || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_adaptation_modal = false;
+            return;
+        }
+        if save_adapted {
+            self.show_adaptation_modal = false;
+            let suggested = format!("{} ({})", plan.profile_name, plan.device_name);
+            let trimmed: String = suggested.chars().take(40).collect();
+            self.open_save_new_profile_modal(&trimmed, false);
+        }
+    }
+
     fn render_update_modal(&mut self, ctx: &egui::Context, update_state: &UpdateState) {
         let Some(manifest) = update_state.manifest() else {
             return;
@@ -2776,6 +4457,31 @@ impl FreeCamDesktopApp {
                 .find(|l| l.camera_id == state.camera_id && l.physical_id == state.physical_id)
                 .or_else(|| c.cameras.first())
         });
+
+        let optics_is_default = is_optics_default(state);
+        ui.add_space(2.0);
+        ui.add_enabled_ui(!optics_is_default, |ui| {
+            let lbl = if optics_is_default {
+                "Optics at Default"
+            } else {
+                "Reset Optics to Default"
+            };
+            let resp = icon_pill_button(
+                ui,
+                Some(IconKind::Reset),
+                lbl,
+                CTRL_BG,
+                if optics_is_default { INK_MUTED } else { INK_PRIMARY },
+                HAIRLINE,
+                Vec2::new(ui.available_width(), 34.0),
+            )
+            .on_hover_text("Reset Focus (AF-C), Exposure (Auto AE, 0 EV), and White Balance (Auto WB)");
+            if resp.clicked() {
+                self.reset_optics_to_default();
+            }
+        });
+        ui.add_space(6.0);
+        flush_divider(ui);
 
         collapsible_section_header(
             ui,

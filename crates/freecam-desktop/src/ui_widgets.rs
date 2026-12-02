@@ -20,6 +20,8 @@ pub const HAIRLINE: Color32 = Color32::from_rgb(43, 43, 51);         // #2B2B33 
 pub const ACCENT: Color32 = Color32::from_rgb(220, 38, 38);          // #DC2626 Pirate Bandana Crimson
 pub const ACCENT_BRIGHT: Color32 = Color32::from_rgb(239, 68, 68);   // #EF4444 Highlight & selection stroke
 pub const ACCENT_SUBTLE: Color32 = Color32::from_rgb(43, 18, 20);    // #2B1214 Selected card tint
+pub const AMBER_SUBTLE: Color32 = Color32::from_rgb(38, 26, 10);     // #261A0A Unsaved indicator tint
+pub const GREEN_SUBTLE: Color32 = Color32::from_rgb(13, 34, 22);     // #0D2216 Non-destructive adaptation tint
 
 pub const INK_PRIMARY: Color32 = Color32::from_rgb(255, 255, 255);   // #FFFFFF Pure white
 pub const INK_SECONDARY: Color32 = Color32::from_rgb(209, 213, 219); // #D1D5DB High-contrast silver
@@ -50,9 +52,17 @@ pub enum IconKind {
     Layers,
     ChevronRight,
     ChevronDown,
+    ChevronUp,
     Eye,
     EyeOff,
     Download,
+    StarFilled,
+    StarOutline,
+    Pencil,
+    Trash,
+    Warning,
+    Check,
+    Reset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +330,133 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, kind: IconKind, co
                 [center + Vec2::new(0.0, r * 0.30), center + Vec2::new(r * 0.52, -r * 0.24)],
                 stroke,
             );
+        }
+        IconKind::ChevronUp => {
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.52, r * 0.24), center + Vec2::new(0.0, -r * 0.30)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(0.0, -r * 0.30), center + Vec2::new(r * 0.52, r * 0.24)],
+                stroke,
+            );
+        }
+        IconKind::StarFilled | IconKind::StarOutline => {
+            let outer_r = r * 0.86;
+            let inner_r = r * 0.38;
+            let mut pts = [Pos2::ZERO; 10];
+            for i in 0..10 {
+                let rad = if i % 2 == 0 { outer_r } else { inner_r };
+                let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::PI / 5.0);
+                let (s, c) = ang.sin_cos();
+                pts[i] = center + Vec2::new(c * rad, s * rad);
+            }
+            if kind == IconKind::StarFilled {
+                for tip in 0..5 {
+                    let prev = pts[(tip * 2 + 9) % 10];
+                    let apex = pts[tip * 2];
+                    let next = pts[(tip * 2 + 1) % 10];
+                    painter.add(Shape::convex_polygon(
+                        vec![center, prev, apex, next],
+                        color,
+                        Stroke::NONE,
+                    ));
+                }
+            } else {
+                let star_stroke = Stroke::new((size * 0.105).clamp(1.2, 2.0), color);
+                for i in 0..10 {
+                    painter.line_segment([pts[i], pts[(i + 1) % 10]], star_stroke);
+                }
+            }
+        }
+        IconKind::Pencil => {
+            let p_stroke = Stroke::new((size * 0.105).clamp(1.2, 2.0), color);
+            let tip = center + Vec2::new(-r * 0.62, r * 0.52);
+            let top = center + Vec2::new(r * 0.44, -r * 0.54);
+            let top2 = center + Vec2::new(r * 0.66, -r * 0.32);
+            let nib_back = center + Vec2::new(-r * 0.30, r * 0.56);
+            let body_back = center + Vec2::new(-r * 0.58, r * 0.26);
+            painter.line_segment([body_back, top], p_stroke);
+            painter.line_segment([top, top2], p_stroke);
+            painter.line_segment([top2, nib_back], p_stroke);
+            painter.line_segment([nib_back, tip], p_stroke);
+            painter.line_segment([tip, body_back], p_stroke);
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.12, r * 0.66), center + Vec2::new(r * 0.72, r * 0.66)],
+                p_stroke,
+            );
+        }
+        IconKind::Trash => {
+            let t_stroke = Stroke::new((size * 0.105).clamp(1.2, 2.0), color);
+            // Lid + handle
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.66, -r * 0.46), center + Vec2::new(r * 0.66, -r * 0.46)],
+                t_stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.26, -r * 0.46), center + Vec2::new(-r * 0.20, -r * 0.74)],
+                t_stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.20, -r * 0.74), center + Vec2::new(r * 0.20, -r * 0.74)],
+                t_stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(r * 0.20, -r * 0.74), center + Vec2::new(r * 0.26, -r * 0.46)],
+                t_stroke,
+            );
+            // Bin body
+            let tl = center + Vec2::new(-r * 0.50, -r * 0.46);
+            let tr = center + Vec2::new(r * 0.50, -r * 0.46);
+            let bl = center + Vec2::new(-r * 0.38, r * 0.72);
+            let br = center + Vec2::new(r * 0.38, r * 0.72);
+            painter.line_segment([tl, bl], t_stroke);
+            painter.line_segment([bl, br], t_stroke);
+            painter.line_segment([br, tr], t_stroke);
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.16, -r * 0.18), center + Vec2::new(-r * 0.14, r * 0.44)],
+                t_stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(r * 0.16, -r * 0.18), center + Vec2::new(r * 0.14, r * 0.44)],
+                t_stroke,
+            );
+        }
+        IconKind::Warning => {
+            let w_stroke = Stroke::new((size * 0.11).clamp(1.3, 2.2), color);
+            let top = center + Vec2::new(0.0, -r * 0.74);
+            let bl = center + Vec2::new(-r * 0.78, r * 0.66);
+            let br = center + Vec2::new(r * 0.78, r * 0.66);
+            painter.line_segment([top, br], w_stroke);
+            painter.line_segment([br, bl], w_stroke);
+            painter.line_segment([bl, top], w_stroke);
+            painter.line_segment(
+                [center + Vec2::new(0.0, -r * 0.26), center + Vec2::new(0.0, r * 0.18)],
+                w_stroke,
+            );
+            painter.circle_filled(center + Vec2::new(0.0, r * 0.42), (r * 0.11).max(1.2), color);
+        }
+        IconKind::Check => {
+            let c_stroke = Stroke::new((size * 0.13).clamp(1.4, 2.4), color);
+            let p0 = center + Vec2::new(-r * 0.54, r * 0.04);
+            let p1 = center + Vec2::new(-r * 0.12, r * 0.48);
+            let p2 = center + Vec2::new(r * 0.58, -r * 0.42);
+            painter.line_segment([p0, p1], c_stroke);
+            painter.line_segment([p1, p2], c_stroke);
+        }
+        IconKind::Reset => {
+            let arc_r = r * 0.64;
+            let segs = 12;
+            for i in 0..segs {
+                let a0 = std::f32::consts::PI + 0.3 - (i as f32) * 4.7 / (segs as f32);
+                let a1 = std::f32::consts::PI + 0.3 - ((i + 1) as f32) * 4.7 / (segs as f32);
+                let p0 = center + Vec2::new(a0.cos() * arc_r, a0.sin() * arc_r);
+                let p1 = center + Vec2::new(a1.cos() * arc_r, a1.sin() * arc_r);
+                painter.line_segment([p0, p1], stroke);
+            }
+            let tip = center + Vec2::new(-arc_r * 0.96, -arc_r * 0.24);
+            painter.line_segment([tip, tip + Vec2::new(r * 0.36, -r * 0.14)], stroke);
+            painter.line_segment([tip, tip + Vec2::new(r * 0.04, -r * 0.38)], stroke);
         }
         IconKind::Eye | IconKind::EyeOff => {
             let hw = r * 0.85;
