@@ -182,6 +182,7 @@ pub struct DesktopController {
     pub vcam_flip_v: Arc<AtomicBool>,
     pub preview_visible: Arc<AtomicBool>,
     pub window_minimized: Arc<AtomicBool>,
+    pub window_unfocused: Arc<AtomicBool>,
     pub manual_bitrate_kbps: Arc<AtomicU32>,
     last_user_cmd_ms: Arc<AtomicU64>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
@@ -222,6 +223,7 @@ impl DesktopController {
             vcam_flip_v: Arc::new(AtomicBool::new(false)),
             preview_visible: Arc::new(AtomicBool::new(true)),
             window_minimized: Arc::new(AtomicBool::new(false)),
+            window_unfocused: Arc::new(AtomicBool::new(false)),
             manual_bitrate_kbps: Arc::new(AtomicU32::new(0)),
             last_user_cmd_ms: Arc::new(AtomicU64::new(0)),
             repaint_ctx: Arc::new(Mutex::new(None)),
@@ -445,6 +447,7 @@ impl DesktopController {
         let vcam_flip_v = self.vcam_flip_v.clone();
         let preview_visible = self.preview_visible.clone();
         let window_minimized = self.window_minimized.clone();
+        let window_unfocused = self.window_unfocused.clone();
         let manual_bitrate = self.manual_bitrate_kbps.clone();
         let last_user_cmd_ms = self.last_user_cmd_ms.clone();
         let repaint_ctx = self.repaint_ctx.clone();
@@ -477,6 +480,7 @@ impl DesktopController {
                         vcam_flip_v,
                         preview_visible,
                         window_minimized,
+                        window_unfocused,
                         repaint_ctx,
                         opts,
                         cmd_rx,
@@ -495,6 +499,7 @@ impl DesktopController {
                         vcam_flip_v,
                         preview_visible,
                         window_minimized,
+                        window_unfocused,
                         manual_bitrate,
                         last_user_cmd_ms,
                         repaint_ctx,
@@ -526,15 +531,39 @@ fn request_ui_repaint(repaint_ctx: &Arc<Mutex<Option<egui::Context>>>) {
     }
 }
 
-/// Builds a crisp lightweight preview `ColorImage` (1:1 up to 960px wide, 2x2 box-averaged above) off the UI thread.
-fn build_preview_color_image(width: u32, height: u32, rgba: &[u8]) -> egui::ColorImage {
+/// Computes the GUI preview frame interval and max preview dimension cap based on focus & VCam load.
+fn preview_budget(
+    unfocused: bool,
+    has_vcam_reader: bool,
+    out_w: u32,
+    target_fps: u32,
+) -> (Duration, usize) {
+    if unfocused {
+        // Window is visible in the background (e.g. side-by-side with Discord):
+        // throttle GUI preview to ~12 fps @ 640px while Virtual Camera stays full-rate & native-res.
+        (Duration::from_millis(83), 640)
+    } else if has_vcam_reader || out_w >= 2560 || target_fps > 60 {
+        (Duration::from_millis(33), 960)
+    } else {
+        (Duration::ZERO, 960)
+    }
+}
+
+/// Builds a crisp lightweight preview `ColorImage` (1:1 up to `max_dim_cap` wide, downsampled above) off the UI thread.
+fn build_preview_color_image(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_dim_cap: usize,
+) -> egui::ColorImage {
     let w = width as usize;
     let h = height as usize;
     if w == 0 || h == 0 || rgba.len() < w * h * 4 {
         return egui::ColorImage::default();
     }
+    let cap = max_dim_cap.max(160);
     let max_dim = w.max(h);
-    let step = if max_dim > 960 { (max_dim + 959) / 960 } else { 1 };
+    let step = if max_dim > cap { (max_dim + cap - 1) / cap } else { 1 };
     if step == 1 {
         return egui::ColorImage::from_rgba_unmultiplied([w, h], rgba);
     }
@@ -582,13 +611,14 @@ fn build_preview_color_image(width: u32, height: u32, rgba: &[u8]) -> egui::Colo
     }
 }
 
-/// Downsamples & converts NV12 directly to a lightweight <=960px GUI preview `ColorImage`,
+/// Downsamples & converts NV12 directly to a lightweight <= `max_dim_cap`px GUI preview `ColorImage`,
 /// skipping full-resolution RGBA conversion when Desktop preview is visible with NV12 SHM.
 fn build_preview_color_image_from_nv12(
     width: u32,
     height: u32,
     stride: u32,
     nv12: &[u8],
+    max_dim_cap: usize,
 ) -> egui::ColorImage {
     let w = width as usize;
     let h = height as usize;
@@ -597,8 +627,9 @@ fn build_preview_color_image_from_nv12(
     if w < 2 || h < 2 || nv12.len() < uv_base + st * (h / 2) {
         return egui::ColorImage::default();
     }
+    let cap = max_dim_cap.max(160);
     let max_dim = w.max(h);
-    let step = if max_dim > 960 { (max_dim + 959) / 960 } else { 1 };
+    let step = if max_dim > cap { (max_dim + cap - 1) / cap } else { 1 };
     let pw = (w + step - 1) / step;
     let ph = (h + step - 1) / step;
     let mut pixels = Vec::with_capacity(pw * ph);
@@ -636,6 +667,7 @@ async fn run_simulator_session(
     vcam_flip_v: Arc<AtomicBool>,
     preview_visible: Arc<AtomicBool>,
     window_minimized: Arc<AtomicBool>,
+    window_unfocused: Arc<AtomicBool>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     opts: ConnectOptions,
     mut cmd_rx: mpsc::UnboundedReceiver<CameraCommand>,
@@ -676,6 +708,7 @@ async fn run_simulator_session(
     let mut seq = 0u64;
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
+    let mut last_preview_time = Instant::now() - Duration::from_secs(1);
 
     while !stop.load(Ordering::Relaxed) {
         let mut do_video = false;
@@ -735,6 +768,7 @@ async fn run_simulator_session(
 
         let want_preview =
             preview_visible.load(Ordering::Relaxed) && !window_minimized.load(Ordering::Relaxed);
+        let unfocused = window_unfocused.load(Ordering::Relaxed);
         let vcam_on = vcam_enabled.load(Ordering::Relaxed);
         let has_vcam_reader = vcam_on && shm.as_mut().ok().is_some_and(|w| w.has_active_readers());
 
@@ -742,6 +776,10 @@ async fn run_simulator_session(
         let vcam_pushed = if want_preview || has_vcam_reader {
             let (raw_w, raw_h, raw_rgba) = sim.render_next_frame();
             let (out_w, out_h) = transformed_dims(raw_w, raw_h, sim.state.rotation_deg);
+            let (preview_interval, preview_cap) =
+                preview_budget(unfocused, has_vcam_reader, out_w, cur_fps);
+            let build_preview_now =
+                want_preview && last_preview_time.elapsed() >= preview_interval;
             if has_vcam_reader {
                 if let Ok(ref mut writer) = shm {
                     writer.set_vcam_flags(compute_vcam_flags(&vcam_mirror_h, &vcam_flip_v));
@@ -756,9 +794,11 @@ async fn run_simulator_session(
                             dst,
                         );
                     });
-                    if pushed && want_preview {
-                        preview_img = writer
-                            .visit_published_front(|rgba, w, h| build_preview_color_image(w, h, rgba));
+                    if pushed && build_preview_now {
+                        last_preview_time = Instant::now();
+                        preview_img = writer.visit_published_front(|rgba, w, h| {
+                            build_preview_color_image(w, h, rgba, preview_cap)
+                        });
                     }
                     pushed
                 } else {
@@ -770,17 +810,19 @@ async fn run_simulator_session(
                         writer.set_inactive();
                     }
                 }
-                let frame = transform_decoded_frame(
-                    DecodedFrame::new_unpooled(raw_w, raw_h, raw_rgba, "Test Camera"),
-                    sim.state.rotation_deg,
-                    sim.state.mirror_horizontal,
-                    sim.state.mirror_vertical,
-                );
-                if want_preview {
+                if build_preview_now {
+                    last_preview_time = Instant::now();
+                    let frame = transform_decoded_frame(
+                        DecodedFrame::new_unpooled(raw_w, raw_h, raw_rgba, "Test Camera"),
+                        sim.state.rotation_deg,
+                        sim.state.mirror_horizontal,
+                        sim.state.mirror_vertical,
+                    );
                     preview_img = Some(build_preview_color_image(
                         frame.width,
                         frame.height,
                         &frame.rgba,
+                        preview_cap,
                     ));
                 }
                 false
@@ -826,6 +868,7 @@ async fn run_simulator_session(
             fps_window_start = Instant::now();
         }
 
+        let has_preview = preview_img.is_some();
         {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -834,7 +877,7 @@ async fn run_simulator_session(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            if preview_img.is_some() {
+            if has_preview {
                 st.latest_preview = preview_img;
             } else if !want_preview {
                 st.latest_preview = None;
@@ -851,7 +894,7 @@ async fn run_simulator_session(
                 st.out_fps = fps;
             }
         }
-        if want_preview {
+        if want_preview && (has_preview || computed_fps.is_some()) {
             request_ui_repaint(&repaint_ctx);
         }
     }
@@ -871,6 +914,7 @@ async fn run_network_session(
     vcam_flip_v: Arc<AtomicBool>,
     preview_visible: Arc<AtomicBool>,
     window_minimized: Arc<AtomicBool>,
+    window_unfocused: Arc<AtomicBool>,
     manual_bitrate: Arc<AtomicU32>,
     last_user_cmd_ms: Arc<AtomicU64>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
@@ -1531,6 +1575,7 @@ async fn run_network_session(
 
                         let want_preview = preview_visible.load(Ordering::Relaxed)
                             && !window_minimized.load(Ordering::Relaxed);
+                        let unfocused = window_unfocused.load(Ordering::Relaxed);
                         let vcam_on = vcam_enabled.load(Ordering::Relaxed);
                         let has_vcam_reader =
                             vcam_on && shm.as_mut().ok().is_some_and(|w| w.has_active_readers());
@@ -1681,13 +1726,10 @@ async fn run_network_session(
 
                         if let Some((out_w, _out_h, backend_name)) = direct_emitted {
                             // Virtual Camera was ALREADY woken via SetEvent above; now optionally
-                            // downsample lightweight GUI preview (throttled to ~30fps at 4K / >60fps
-                            // so egui texture uploads never steal CPU from 4K60 / 120fps VCam!).
-                            let preview_interval = if out_w >= 2560 || active_target_fps > 60 {
-                                Duration::from_millis(33)
-                            } else {
-                                Duration::ZERO
-                            };
+                            // downsample lightweight GUI preview using `preview_budget` so background/VCam
+                            // streaming keeps GPU 3D & OpenGL usage minimal while VCam stays full-rate.
+                            let (preview_interval, preview_cap) =
+                                preview_budget(unfocused, has_vcam_reader, out_w, active_target_fps);
                             let preview_img = if want_preview
                                 && last_preview_time.elapsed() >= preview_interval
                             {
@@ -1695,9 +1737,15 @@ async fn run_network_session(
                                 shm.as_ref().ok().and_then(|writer| {
                                     writer.visit_published_front_ex(|bytes, w, h, stride, fmt| {
                                         if fmt == SHM_FORMAT_NV12 {
-                                            build_preview_color_image_from_nv12(w, h, stride, bytes)
+                                            build_preview_color_image_from_nv12(
+                                                w,
+                                                h,
+                                                stride,
+                                                bytes,
+                                                preview_cap,
+                                            )
                                         } else {
-                                            build_preview_color_image(w, h, bytes)
+                                            build_preview_color_image(w, h, bytes, preview_cap)
                                         }
                                     })
                                 })
@@ -1734,11 +1782,8 @@ async fn run_network_session(
                         } else if let Some((dec, ts_us)) = last_emitted {
                             let backend_name = dec.backend;
                             let (out_w, out_h) = transformed_dims(dec.width, dec.height, rot);
-                            let preview_interval = if out_w >= 2560 || active_target_fps > 60 {
-                                Duration::from_millis(33)
-                            } else {
-                                Duration::ZERO
-                            };
+                            let (preview_interval, preview_cap) =
+                                preview_budget(unfocused, has_vcam_reader, out_w, active_target_fps);
                             let build_preview_now =
                                 want_preview && last_preview_time.elapsed() >= preview_interval;
                             let mut preview_img: Option<egui::ColorImage> = None;
@@ -1773,7 +1818,7 @@ async fn run_network_session(
                                     if pushed && build_preview_now {
                                         last_preview_time = Instant::now();
                                         preview_img = writer.visit_published_front(|rgba, w, h| {
-                                            build_preview_color_image(w, h, rgba)
+                                            build_preview_color_image(w, h, rgba, preview_cap)
                                         });
                                     }
                                     pushed
@@ -1796,6 +1841,7 @@ async fn run_network_session(
                                         transformed.width,
                                         transformed.height,
                                         &transformed.rgba,
+                                        preview_cap,
                                     ));
                                 }
                                 false
@@ -2003,5 +2049,44 @@ fn apply_optimistic(state: &mut ActiveCameraState, cmd: &CameraCommand) {
             state.focus_mode = freecam_protocol::camera::FocusMode::Auto;
         }
         CameraCommand::RequestKeyframe => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_budget_scales_down_when_unfocused_or_streaming_vcam() {
+        assert_eq!(
+            preview_budget(true, false, 1920, 60),
+            (Duration::from_millis(83), 640)
+        );
+        assert_eq!(
+            preview_budget(true, true, 1920, 30),
+            (Duration::from_millis(83), 640)
+        );
+        assert_eq!(
+            preview_budget(false, true, 1920, 30),
+            (Duration::from_millis(33), 960)
+        );
+        assert_eq!(
+            preview_budget(false, false, 3840, 30),
+            (Duration::from_millis(33), 960)
+        );
+        assert_eq!(
+            preview_budget(false, false, 1920, 60),
+            (Duration::ZERO, 960)
+        );
+    }
+
+    #[test]
+    fn nv12_preview_respects_640_cap_for_1080p() {
+        let w = 1920usize;
+        let h = 1080usize;
+        let nv12 = vec![128u8; w * h * 3 / 2];
+        let img = build_preview_color_image_from_nv12(w as u32, h as u32, w as u32, &nv12, 640);
+        assert_eq!(img.size, [640, 360]);
+        assert_eq!(img.pixels.len(), 640 * 360);
     }
 }

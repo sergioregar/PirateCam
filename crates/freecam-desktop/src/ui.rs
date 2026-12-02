@@ -90,6 +90,8 @@ pub struct FreeCamDesktopApp {
     pc_codecs: PcCodecSupport,
     show_preview: bool,
     was_minimized: bool,
+    window_occluded: bool,
+    last_occlusion_check: Instant,
     tray: Option<crate::tray::SystemTray>,
     main_hwnd: Option<isize>,
     hidden_to_tray: bool,
@@ -225,6 +227,8 @@ impl FreeCamDesktopApp {
             pc_codecs: scan_pc_decoder_codecs(),
             show_preview: true,
             was_minimized: false,
+            window_occluded: false,
+            last_occlusion_check: Instant::now(),
             tray: crate::tray::SystemTray::new(Some(cc.egui_ctx.clone())),
             main_hwnd: None,
             hidden_to_tray: false,
@@ -326,6 +330,9 @@ impl FreeCamDesktopApp {
             self.main_hwnd = crate::tray::find_main_hwnd();
         }
         self.hidden_to_tray = hide;
+        if !hide {
+            self.window_occluded = false;
+        }
         self.ctrl
             .window_minimized
             .store(hide, Ordering::Relaxed);
@@ -342,10 +349,16 @@ impl FreeCamDesktopApp {
     }
 
     fn upload_latest_frame(&mut self, ctx: &egui::Context) -> bool {
-        let minimized =
-            self.hidden_to_tray || (ctx.input(|i| i.viewport().minimized) == Some(true));
-        self.ctrl.window_minimized.store(minimized, Ordering::Relaxed);
+        let win_minimized = crate::tray::is_main_window_minimized(self.main_hwnd);
+        let minimized = self.hidden_to_tray
+            || win_minimized
+            || (ctx.input(|i| i.viewport().minimized) == Some(true));
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        self.ctrl.window_unfocused.store(!focused, Ordering::Relaxed);
+
         if minimized {
+            self.window_occluded = false;
+            self.ctrl.window_minimized.store(true, Ordering::Relaxed);
             if !self.was_minimized {
                 self.was_minimized = true;
                 self.video_texture = None;
@@ -358,6 +371,21 @@ impl FreeCamDesktopApp {
             return false;
         }
         self.was_minimized = false;
+
+        if focused {
+            self.window_occluded = false;
+        } else if self.last_occlusion_check.elapsed() >= Duration::from_millis(400) {
+            self.last_occlusion_check = Instant::now();
+            self.window_occluded = crate::tray::is_main_window_occluded(self.main_hwnd);
+        }
+        self.ctrl
+            .window_minimized
+            .store(self.window_occluded, Ordering::Relaxed);
+
+        if self.window_occluded {
+            self.ctrl.shared.lock().latest_preview = None;
+            return false;
+        }
 
         if !self.show_preview {
             if self.video_texture.is_some() {
@@ -567,10 +595,51 @@ impl eframe::App for FreeCamDesktopApp {
             }
         }
 
+        let tray_action = self.tray.as_ref().and_then(|t| t.poll());
+        if let Some(action) = tray_action {
+            match action {
+                crate::tray::TrayAction::ShowWindow => self.set_hidden_to_tray(false, ctx),
+                crate::tray::TrayAction::QuitApp => {
+                    self.quitting = true;
+                    self.ctrl.disconnect();
+                    self.tray.take();
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+
+        let update_state = self.updater.state();
+        match &update_state {
+            UpdateState::Available(manifest) => {
+                if self.update_prompted_version.as_deref() != Some(manifest.version.as_str()) {
+                    self.update_prompted_version = Some(manifest.version.clone());
+                    self.show_update_modal = true;
+                }
+            }
+            UpdateState::ReadyToExit(_) => {
+                self.quitting = true;
+                self.ctrl.stop_session();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            _ => {}
+        }
+
+        let more_frames_pending = self.upload_latest_frame(ctx);
+
+        // When hidden to system tray or minimized, skip 100% of egui widget layout,
+        // vector tessellation, and GPU draw calls so background streaming uses ~0% 3D GPU.
+        if (self.hidden_to_tray || self.was_minimized) && !self.quitting {
+            ctx.request_repaint_after(if self.hidden_to_tray {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(2)
+            });
+            return;
+        }
+
         let is_maximized = ctx.input(|i| i.viewport().maximized) == Some(true);
         handle_frameless_window_edges(ctx, is_maximized);
 
-        let more_frames_pending = self.upload_latest_frame(ctx);
         if more_frames_pending {
             ctx.request_repaint();
         }
@@ -621,19 +690,6 @@ impl eframe::App for FreeCamDesktopApp {
             ConnectionStatus::Connected { .. } | ConnectionStatus::Connecting(_)
         );
 
-        let tray_action = self.tray.as_ref().and_then(|t| t.poll());
-        if let Some(action) = tray_action {
-            match action {
-                crate::tray::TrayAction::ShowWindow => self.set_hidden_to_tray(false, ctx),
-                crate::tray::TrayAction::QuitApp => {
-                    self.quitting = true;
-                    self.ctrl.disconnect();
-                    self.tray.take();
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
-        }
-
         if is_simulator {
             self.was_simulator_active = true;
         } else if self.was_simulator_active && matches!(status, ConnectionStatus::Disconnected) {
@@ -657,21 +713,6 @@ impl eframe::App for FreeCamDesktopApp {
             self.no_signal_fade_t = (self.no_signal_fade_t - alpha_step).max(want_no_signal_alpha);
         }
 
-        let update_state = self.updater.state();
-        match &update_state {
-            UpdateState::Available(manifest) => {
-                if self.update_prompted_version.as_deref() != Some(manifest.version.as_str()) {
-                    self.update_prompted_version = Some(manifest.version.clone());
-                    self.show_update_modal = true;
-                }
-            }
-            UpdateState::ReadyToExit(_) => {
-                self.ctrl.stop_session();
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-            _ => {}
-        }
-
         if update_state.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if self.bitrate_pending
@@ -683,6 +724,8 @@ impl eframe::App for FreeCamDesktopApp {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if self.hidden_to_tray || self.was_minimized {
             ctx.request_repaint_after(Duration::from_secs(2));
+        } else if self.window_occluded {
+            ctx.request_repaint_after(Duration::from_millis(600));
         } else if !self.show_preview {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else if self.tap_focus_reticle.is_some()
@@ -691,11 +734,11 @@ impl eframe::App for FreeCamDesktopApp {
         {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if is_connected {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            ctx.request_repaint_after(Duration::from_millis(500));
         } else if is_busy {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
 
         if is_connected && !sim_stopping && session_id != 0 && session_id != self.handled_connect_session_id {

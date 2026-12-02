@@ -2083,6 +2083,7 @@ mod mf_decoder {
             F: FnMut(&[u8], u32, u32, usize, u32),
         {
             let mut produced_any = false;
+            let mut deferred_sample: Option<IMFSample> = None;
             for _ in 0..8 {
                 let sample_for_call = if self.mft_provides_samples {
                     None
@@ -2112,7 +2113,9 @@ mod mf_decoder {
                             unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pSample) };
                         let _ = unsafe { std::mem::ManuallyDrop::take(&mut out_data[0].pEvents) };
                         if produce_pixels {
-                            if let Some(s) = returned {
+                            if self.mft_provides_samples {
+                                deferred_sample = returned;
+                            } else if let Some(s) = returned {
                                 let w = self.width;
                                 let h = self.height;
                                 self.extract_nv12_sample(&s, |slice, stride, plane_h| {
@@ -2137,6 +2140,13 @@ mod mf_decoder {
                         break;
                     }
                 }
+            }
+            if let Some(s) = deferred_sample {
+                let w = self.width;
+                let h = self.height;
+                self.extract_nv12_sample(&s, |slice, stride, plane_h| {
+                    on_nv12(slice, w, h, stride, plane_h);
+                });
             }
             produced_any
         }

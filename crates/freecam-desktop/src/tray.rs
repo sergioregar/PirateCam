@@ -26,9 +26,22 @@ pub(crate) fn clamp_popup_origin(
     (x, y)
 }
 
+/// Returns true when `cover` completely covers `target` (within 2px window border tolerance).
+pub(crate) fn rect_covers_target(
+    cover: (i32, i32, i32, i32),
+    target: (i32, i32, i32, i32),
+) -> bool {
+    let (cl, ct, cr, cb) = cover;
+    let (tl, tt, tr, tb) = target;
+    if cr <= cl || cb <= ct || tr <= tl || tb <= tt {
+        return false;
+    }
+    cl <= tl + 2 && ct <= tt + 2 && cr >= tr - 2 && cb >= tb - 2
+}
+
 #[cfg(windows)]
 mod win_tray {
-    use super::{TRAY_MENU_LAYOUT, TrayMenuEntry, clamp_popup_origin};
+    use super::{TRAY_MENU_LAYOUT, TrayMenuEntry, clamp_popup_origin, rect_covers_target};
     use std::collections::VecDeque;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -40,8 +53,8 @@ mod win_tray {
         BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
-        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-        DwmSetWindowAttribute,
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
@@ -68,15 +81,17 @@ mod win_tray {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_DROPSHADOW, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
-        DestroyWindow, DispatchMessageW, EnumWindows, GWLP_USERDATA, GetClientRect, GetCursorPos,
-        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON,
-        HWND_MESSAGE, ICONINFO, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW, MSG,
-        PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-        SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ShowWindowAsync,
-        WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CONTEXTMENU,
-        WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_PAINT, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP,
+        DestroyWindow, DispatchMessageW, EnumWindows, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA,
+        GetClientRect, GetCursorPos, GetLayeredWindowAttributes, GetMessageW, GetSystemMetrics,
+        GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+        HICON, HWND_MESSAGE, ICONINFO, IDC_ARROW, IsIconic, IsWindowVisible,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, LoadCursorW, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ShowWindowAsync, WA_INACTIVE,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+        WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows_core::{PCWSTR, w};
 
@@ -873,6 +888,106 @@ mod win_tray {
         unsafe { IsWindowVisible(HWND(raw as *mut _)).as_bool() }
     }
 
+    pub fn is_main_window_minimized(hwnd_raw: Option<isize>) -> bool {
+        let Some(raw) = hwnd_raw else {
+            return false;
+        };
+        let hwnd = HWND(raw as *mut _);
+        unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() }
+    }
+
+    fn effective_window_rect(hwnd: HWND) -> Option<RECT> {
+        let mut rect = RECT::default();
+        let got_dwm = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+        };
+        if !got_dwm && unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return None;
+        }
+        Some(rect)
+    }
+
+    pub fn is_main_window_occluded(hwnd_raw: Option<isize>) -> bool {
+        let Some(raw) = hwnd_raw else {
+            return false;
+        };
+        let hwnd = HWND(raw as *mut _);
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return true;
+            }
+            let Some(target_rc) = effective_window_rect(hwnd) else {
+                return false;
+            };
+            if target_rc.right <= target_rc.left || target_rc.bottom <= target_rc.top {
+                return true;
+            }
+            let target = (
+                target_rc.left,
+                target_rc.top,
+                target_rc.right,
+                target_rc.bottom,
+            );
+
+            let mut cur_opt = GetWindow(hwnd, GW_HWNDPREV).ok();
+            for _ in 0..256 {
+                let Some(cur) = cur_opt else {
+                    break;
+                };
+                if cur.0.is_null() {
+                    break;
+                }
+                let next_opt = GetWindow(cur, GW_HWNDPREV).ok();
+                if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
+                    let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+                    let skip_style =
+                        (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0)) != 0;
+                    if !skip_style {
+                        let mut skip_layered = false;
+                        if (ex & WS_EX_LAYERED.0) != 0 {
+                            let mut alpha = 0u8;
+                            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                            if GetLayeredWindowAttributes(cur, None, Some(&mut alpha), Some(&mut flags))
+                                .is_err()
+                                || (flags.0 & LWA_COLORKEY.0) != 0
+                                || (flags.0 & LWA_ALPHA.0) == 0
+                                || alpha < 255
+                            {
+                                skip_layered = true;
+                            }
+                        }
+                        if !skip_layered {
+                            let mut cloaked = 0u32;
+                            let is_cloaked = DwmGetWindowAttribute(
+                                cur,
+                                DWMWA_CLOAKED,
+                                (&mut cloaked as *mut u32).cast(),
+                                std::mem::size_of::<u32>() as u32,
+                            )
+                            .is_ok()
+                                && cloaked != 0;
+                            if !is_cloaked {
+                                if let Some(r) = effective_window_rect(cur) {
+                                    if rect_covers_target((r.left, r.top, r.right, r.bottom), target) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur_opt = next_opt;
+            }
+        }
+        false
+    }
+
     pub fn set_main_window_hidden(hwnd_raw: Option<isize>, hide: bool) {
         let raw = hwnd_raw.or_else(find_main_hwnd);
         let Some(raw) = raw else { return };
@@ -1006,8 +1121,9 @@ mod win_tray {
 
 #[cfg(windows)]
 pub use win_tray::{
-    SystemTray, TrayAction, check_vcam_registration, find_main_hwnd, is_main_window_visible,
-    register_vcam_elevated, set_main_window_hidden,
+    SystemTray, TrayAction, check_vcam_registration, find_main_hwnd, is_main_window_minimized,
+    is_main_window_occluded, is_main_window_visible, register_vcam_elevated,
+    set_main_window_hidden,
 };
 
 #[cfg(not(windows))]
@@ -1037,6 +1153,12 @@ mod fallback_tray {
     pub fn is_main_window_visible(_: Option<isize>) -> bool {
         true
     }
+    pub fn is_main_window_minimized(_: Option<isize>) -> bool {
+        false
+    }
+    pub fn is_main_window_occluded(_: Option<isize>) -> bool {
+        false
+    }
     pub fn set_main_window_hidden(_: Option<isize>, _: bool) {}
     pub fn check_vcam_registration() -> (bool, String) {
         (false, "Windows only".into())
@@ -1051,7 +1173,7 @@ pub use fallback_tray::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{TRAY_MENU_LAYOUT, TrayMenuEntry, clamp_popup_origin};
+    use super::{TRAY_MENU_LAYOUT, TrayMenuEntry, clamp_popup_origin, rect_covers_target};
 
     #[test]
     fn tray_menu_contains_only_quit() {
@@ -1067,5 +1189,15 @@ mod tests {
         let (x2, y2) = clamp_popup_origin(2, 10, 136, 44, 0, 0, 1920, 1040);
         assert_eq!(x2, 6);
         assert_eq!(y2, 6);
+    }
+
+    #[test]
+    fn rect_covers_target_handles_exact_tolerance_and_partial_overlap() {
+        let target = (100, 100, 1380, 840);
+        assert!(rect_covers_target((0, 0, 1920, 1040), target));
+        assert!(rect_covers_target((102, 102, 1378, 838), target));
+        assert!(!rect_covers_target((110, 100, 1380, 840), target));
+        assert!(!rect_covers_target((100, 100, 900, 840), target));
+        assert!(!rect_covers_target((0, 0, 0, 0), target));
     }
 }
